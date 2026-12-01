@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3
+
+- When the running session holds older pi-quota-panel code than the checkout (after a `git pull`), a line above the editor says so: `updated on disk, /reload to use: pi-quota-panel <old>→<new>`. pi reads extensions only at start and on `/reload`, not on `/new` or `/resume`. `updates.ts` is shared unchanged with the other pi-* extensions, which draw the same single line.
+
 ## 0.7.2
 
 - The exhaustion time after today is shown in days and hours, rounded down (`4일 3시간 뒤 소진`). 0.7.1 rounded up to whole days, so a window running out in 4.1 days read `5일 내` next to a reset in 4d14h and the red warning looked wrong.

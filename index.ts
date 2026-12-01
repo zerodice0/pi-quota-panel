@@ -12,6 +12,7 @@ import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/
 import { Type } from "typebox";
 import { openStore, type Sample, sessionsDir, type Store, type WindowKey } from "./db.ts";
 import { analyze, isPriced, kTokens, percent, type Report, riseOf } from "./diagnose.ts";
+import { watchUpdates } from "./updates.ts";
 import {
 	judge,
 	type Mark,
@@ -510,6 +511,8 @@ const STATUS_KEY = "quota-panel";
 const MOVE_ARGS = ["left", "right", "up", "down", "top-left", "top-right", "bottom-left", "bottom-right"];
 
 export default function (pi: ExtensionAPI) {
+	// 세션이 읽어 둔 코드가 체크아웃보다 오래되면 /reload가 필요하다고 입력창 위에 알림(pi-team의 updates.ts 사본)
+	watchUpdates(pi, "pi-quota-panel");
 	const panel = new QuotaPanel();
 	// showOverlay는 이 객체를 참조로 보관하고 매 프레임 다시 읽으므로, offset을 바꾸면 바로 위치가 바뀜
 	const options: OverlayOptions = {

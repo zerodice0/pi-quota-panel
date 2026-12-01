@@ -7,6 +7,7 @@ pi extension that draws a non-capturing overlay with Claude / Codex 5h·7d usage
 - `index.ts`: data fetch (`fetchAnthropic`, `fetchCodex`), burn rate (`trendOf`), rendering (`QuotaPanel`), overlay + mouse drag, `/quota` command and shortcuts.
 - `diagnose.ts`: pure analysis of a time range (`analyze`): cost split, sessions, concurrency and the cause patterns with their actions. Thresholds are constants at the top; tune them against real session data, not intuition (agentic work normally reaches 4–5 turns per minute).
 - `effect.ts`: pure before/after comparison for `/quota mark` / `/quota check` / the `quota_effect` tool (`measure`, `judge`) and the spike thresholds (`SURGE`) shared with the panel.
+- `updates.ts` (+ `updates.test.ts`): verbatim copy of pi-team's reload notice. Do not edit it here; report problems to pi-team (HAM `local/white-rabbit`), which fixes and redistributes it.
 - `db.ts`: SQLite store `~/.pi/agent/quota-panel.db` (`quota_samples`, `turns`, `file_offsets`, `lease`, `meta`) and incremental ingest of pi session JSONL.
 
 ## Rules

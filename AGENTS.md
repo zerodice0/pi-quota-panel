@@ -33,4 +33,8 @@ pi extension that draws a non-capturing overlay with Claude / Codex 5h·7d usage
 
 ## Deployment
 
-Herdr machines (macbook, rogallyx, winmini, sjum-u22, EDX-DEV2, winmax2) load this package from a clone at `~/workspace/development/pi-quota-panel` listed in `~/.pi/agent/settings.json` `packages`. Update with `git pull --ff-only` on each machine, then `/reload` in running pi sessions.
+- rogallyx is the development machine and loads the local checkout `~/workspace/development/pi-quota-panel` from `~/.pi/agent/settings.json` `packages`.
+- Every other machine (macbook-pro, winmini, s-mac-studio, winmax2, …) lists `git:github.com/zerodice0/pi-quota-panel` in `packages`; pi keeps that checkout under `~/.pi/agent/git/github.com/zerodice0/pi-quota-panel`. Old clones in `~/workspace/development/pi-quota-panel` on those machines are no longer loaded; do not pull them as a deployment step.
+- To release: commit, push `main` (and the `vX.Y.Z` tag), then run `pi update --extensions` (all pi-* extensions) or `pi update git:github.com/zerodice0/pi-quota-panel` on each machine. pi installs dependencies itself.
+- Remote runs go through `ssh <host> 'bash -s' <<'EOF'`, because macOS login shells are fish; put node (fnm) and `/opt/homebrew/bin` on `PATH` there.
+- Verify with `(echo '{"id":"1","type":"get_commands"}'; sleep 10) | pi --mode rpc --no-session`: the `quota` command's `sourceInfo.path` must be under `~/.pi/agent/git/`. Running sessions pick up the new code only after `/reload`; the `updates.ts` line says when.

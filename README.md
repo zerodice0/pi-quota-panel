@@ -20,7 +20,9 @@ A [pi](https://github.com/earendil-works/pi) extension that shows a small overla
 pi install git:github.com/zerodice0/pi-quota-panel
 ```
 
-Or clone it and add the local path to `packages` in `~/.pi/agent/settings.json`:
+Update it with `pi update --extensions` (every installed extension) or `pi update git:github.com/zerodice0/pi-quota-panel`, then `/reload` running sessions; a line above the editor says when one is due.
+
+For development, clone it and add the local path to `packages` in `~/.pi/agent/settings.json` instead:
 
 ```json
 { "packages": ["../../workspace/development/pi-quota-panel"] }

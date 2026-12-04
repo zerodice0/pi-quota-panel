@@ -3,6 +3,7 @@
  * 토글: ctrl+shift+r, alt+u 또는 /quota (on|off|refresh|reset|move|login)
  * 위치는 /quota move(키보드)나 fullscreen 모드의 마우스 드래그로 옮기고, ~/.pi/agent/quota-panel.json에 저장됨
  */
+import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -10,8 +11,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { KeyId, OverlayHandle, OverlayOptions, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { openStore, type Sample, sessionsDir, type Store, type WindowKey } from "./db.ts";
+import { openStore, sessionsDir, type Store, type WindowKey } from "./db.ts";
 import { analyze, isPriced, kTokens, percent, type Report, riseOf } from "./diagnose.ts";
+import { type Level, recentSpan, type Trend, trendOf } from "./trend.ts";
 import { watchUpdates } from "./updates.ts";
 import {
 	judge,
@@ -65,8 +67,6 @@ const PROVIDERS: { id: ProviderId; name: string; aliases: string[] }[] = [
 	{ id: "openai-codex", name: "Codex", aliases: ["codex", "openai-codex", "openai"] },
 ];
 
-/** rate는 단위 시간(5h는 1시간, 7d는 1일)당 늘어난 %p, eta는 이 속도로 100%에 닿는 시각 */
-type Trend = { rate: number; unit: "h" | "d"; eta?: number };
 type Win = { pct: number; resetAt: number; trend?: Trend } | null;
 type Status = { fetchedAt: number; rows: Row[] };
 /**
@@ -76,6 +76,8 @@ type Status = { fetchedAt: number; rows: Row[] };
 type Row = {
 	id: ProviderId;
 	name: string;
+	/** 로그인한 계정 식별값의 해시. 표본·급증·조치 효과를 계정마다 따로 다루는 데 씀(모르면 undefined) */
+	account?: string;
 	h5: Win;
 	d7: Win;
 	error?: string;
@@ -123,18 +125,42 @@ async function getJson(url: string, headers: Record<string, string>) {
 	return res.json() as Promise<any>;
 }
 
+const accountKey = (raw: string) => createHash("sha256").update(raw).digest("hex").slice(0, 12);
+
+/**
+ * Claude 계정 식별값. 사용량 응답에는 계정이 없어 프로필을 한 번 조회하고 토큰별로 기억함(토큰이 바뀔 때만 다시 부름).
+ * 실패하면 undefined라 그 표본은 '계정을 모르는 표본'으로 남음
+ */
+const anthropicAccounts = new Map<string, string>();
+async function anthropicAccount(token: string, headers: Record<string, string>): Promise<string | undefined> {
+	const cached = anthropicAccounts.get(token);
+	if (cached) return cached;
+	try {
+		const p = await getJson("https://api.anthropic.com/api/oauth/profile", headers);
+		const id = p?.account?.uuid;
+		if (typeof id !== "string") return undefined;
+		const key = accountKey(`anthropic:${id}`);
+		anthropicAccounts.set(token, key);
+		return key;
+	} catch {
+		return undefined;
+	}
+}
+
 async function fetchAnthropic(ctx: ExtensionContext): Promise<Row | null> {
 	if (!readAuthFile().anthropic) return null;
 	const row: Row = { id: "anthropic", name: "Claude", h5: null, d7: null };
 	try {
 		const token = await tokenFor(ctx, "anthropic");
 		if (!token) throw new LoginError();
-		const j = await getJson("https://api.anthropic.com/api/oauth/usage", {
-			Authorization: `Bearer ${token}`,
-			"anthropic-beta": "oauth-2025-04-20",
-		});
+		const headers = { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" };
+		const j = await getJson("https://api.anthropic.com/api/oauth/usage", headers);
+		row.account = await anthropicAccount(token, headers);
+		// utilization은 정수로 반올림된 값이라 utilization_precise(소수 첫째 자리)가 있으면 그것을 씀
 		const win = (w: any): Win =>
-			w && typeof w.utilization === "number" ? { pct: w.utilization, resetAt: Date.parse(w.resets_at) } : null;
+			w && typeof w.utilization === "number"
+				? { pct: typeof w.utilization_precise === "number" ? w.utilization_precise : w.utilization, resetAt: Date.parse(w.resets_at) }
+				: null;
 		row.h5 = win(j.five_hour);
 		row.d7 = win(j.seven_day);
 	} catch (e) {
@@ -154,10 +180,14 @@ async function fetchCodex(ctx: ExtensionContext): Promise<Row | null> {
 		const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
 		if (cred.accountId) headers["ChatGPT-Account-Id"] = cred.accountId;
 		const j = await getJson("https://chatgpt.com/backend-api/wham/usage", headers);
+		const who = [j.account_id ?? cred.accountId, j.user_id].filter((x) => typeof x === "string" && x);
+		if (who.length) row.account = accountKey(`openai-codex:${who.join(":")}`);
 		// primary/secondary 중 어느 쪽이 5h인지 고정돼 있지 않으므로 구간 길이로 판별
 		for (const w of [j.rate_limit?.primary_window, j.rate_limit?.secondary_window]) {
 			if (!w || typeof w.used_percent !== "number") continue;
-			const v = { pct: w.used_percent, resetAt: Date.now() + (w.reset_after_seconds ?? 0) * 1000 };
+			// reset_at(절대 시각)이 있으면 그것을 씀. 조회 시각 + reset_after_seconds는 조회마다 몇 초씩 흔들림
+			const resetAt = typeof w.reset_at === "number" ? w.reset_at * 1000 : Date.now() + (w.reset_after_seconds ?? 0) * 1000;
+			const v = { pct: w.used_percent, resetAt };
 			if ((w.limit_window_seconds ?? 0) <= 6 * 3600) row.h5 = v;
 			else row.d7 = v;
 		}
@@ -196,31 +226,14 @@ function ago(ts: number): string {
 }
 
 // ── 소모 속도 ──────────────────────────────────────────────
-// 5h는 최근 30분, 7d는 최근 6시간의 표본으로 속도를 구함. 표본 간격이 너무 짧으면 흔들리므로 최소 구간을 둠.
-// 5h를 1시간, 7d를 24시간으로 보면 조치로 속도가 떨어져도 그동안 급증 구간이 속도에 남아 '소진 예상'이 계속 빨갛게 보임
-const TREND = {
-	"5h": { span: 30 * 60_000, minSpan: 10 * 60_000, unit: "h", unitMs: 3600_000 },
-	"7d": { span: 6 * 3600_000, minSpan: 2 * 3600_000, unit: "d", unitMs: 24 * 3600_000 },
-} as const;
+// 계산은 trend.ts(창 평균 페이스와 최근 1/7 구간 속도 중 큰 값, 리셋 때 예상 사용률로 단계 구분)
 
-function trendOf(samples: Sample[], win: NonNullable<Win>, key: WindowKey): Trend | undefined {
-	const cfg = TREND[key];
-	// 리셋으로 사용률이 떨어진 뒤의 표본만 씁
-	let start = 0;
-	for (let i = 1; i < samples.length; i++) if (samples[i].pct < samples[i - 1].pct - 0.5) start = i;
-	const s = samples.slice(start);
-	if (s.length < 2) return undefined;
-	const first = s[0];
-	const last = s[s.length - 1];
-	const dt = last.at - first.at;
-	if (dt < cfg.minSpan) return undefined;
-	const perMs = (last.pct - first.pct) / dt;
-	return {
-		rate: perMs * cfg.unitMs,
-		unit: cfg.unit,
-		eta: perMs > 0 ? last.at + Math.max(0, 100 - win.pct) / perMs : undefined,
-	};
-}
+/** 단계별 글자색. 빨강은 리셋 전에 확실히 바닥날 때, 주황은 빠듯할 때 */
+const levelTint = (l: Level | undefined) => (l === "crit" ? C.crit : l === "warn" ? C.warn : C.dim);
+const worstLevel = (r: Row): Level | undefined => {
+	const ls = [r.h5?.trend?.level, r.d7?.trend?.level];
+	return ls.includes("crit") ? "crit" : ls.includes("warn") ? "warn" : undefined;
+};
 
 /**
  * 소진 예상 시각을 짧게. 오늘 안이면 "19:01", 24시간 안이면 "9시간 뒤", 그 뒤는 "4일 3시간 뒤".
@@ -239,14 +252,17 @@ function etaText(ts: number): string {
 	return hours % 24 ? `${Math.floor(hours / 24)}일 ${hours % 24}시간 뒤` : `${hours / 24}일 뒤`;
 }
 
-/** 예: "+18%/h · 14:20 소진", "+16%/일 · 4일 3시간 뒤 소진"(리셋 전에 다 씀), "+4%/h · 리셋까지 여유" */
-function trendText(w: NonNullable<Win>): { text: string; danger: boolean } | undefined {
+/**
+ * 예: "+16%/일 · 4일 3시간 뒤 소진"(빨강: 리셋 전에 바닥남), "+14%/일 · 리셋 때 ≈98%"(주황: 빠듯함),
+ * "+9%/일 · 리셋 때 ≈70%"(여유). 리셋 때 예상 사용률은 리셋 시간과 따로 비교할 필요가 없어 더 읽기 쉬움
+ */
+function trendText(w: NonNullable<Win>): { text: string; short: string; level: Level } | undefined {
 	const t = w.trend;
 	if (!t || t.rate <= 0) return undefined;
 	const value = t.rate >= 10 ? Math.round(t.rate) : Math.round(t.rate * 10) / 10;
 	const rate = `+${value}%/${t.unit === "h" ? "h" : "일"}`;
-	const danger = isDanger(w);
-	return { text: danger ? `${rate} · ${etaText(t.eta!)} 소진` : `${rate} · 리셋까지 여유`, danger };
+	const outlook = t.level === "crit" && t.eta ? `${etaText(t.eta)} 소진` : `리셋 때 ≈${Math.round(Math.min(t.projected, 999))}%`;
+	return { text: `${rate} · ${outlook}`, short: t.level === "ok" ? rate : `${rate} ${outlook}`, level: t.level };
 }
 
 // ── 원인 분석 화면 ──────────────────────────────────────────
@@ -354,13 +370,11 @@ function effectViewLines(m: Mark, ev: Evaluation | undefined, now: number): stri
 
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
-/** 지금 속도로는 리셋 전에 100%에 닿음 */
-const isDanger = (w: Win) => !!w?.trend?.eta && w.trend.rate > 0 && w.trend.eta < w.resetAt;
 
 /**
  * 편집창 아래 사용량 줄의 내용. detail에 따라 길이를 줄임
- * - full: 사용률에 속도, 소진 예상 시각, 급증 원인까지. 예: "Claude 5h 42% +22%/h 19:01 소진 큰 컨텍스트 반복 · Codex 7d 77%"
- * - compact: 사용률만. 리셋 전에 소진될 속도이거나 급증 원인이 있으면 사용률을 빨간색으로 칠함
+ * - full: 사용률에 속도, 전망(빨강·주황일 때), 급증 원인까지. 예: "Claude 5h 42% +22%/h 19:01 소진 큰 컨텍스트 반복 · Codex 7d 77%"
+ * - compact: 사용률만. 리셋 전에 바닥날 속도이거나 급증 중이면 빨강, 빠듯하면 주황으로 사용률을 칠함
  * - tiny: compact에서 구간 표시(5h/7d)까지 뺌
  */
 type Detail = "full" | "compact" | "tiny";
@@ -370,16 +384,14 @@ function statusText(rows: Row[], detail: Detail): string {
 		if (r.error) return `${name} ${fg(r.needsLogin ? C.warn : C.crit, r.needsLogin ? "로그인 필요" : "조회 실패")}`;
 		const [label, w] = r.h5 ? (["5h", r.h5] as const) : (["7d", r.d7] as const);
 		if (!w) return `${name} ${fg(C.dim, "기록 없음")}`;
-		const alert = isDanger(r.h5) || isDanger(r.d7) || !!r.cause;
+		// 짧은 표시에서는 사용률 색으로만 알림: 급증 중이거나 리셋 전에 바닥날 속도면 빨강, 빠듯하면 주황
+		const level = r.cause ? "crit" : worstLevel(r);
 		const pct = `${Math.round(w.pct)}%`;
 		const head = detail === "tiny" ? name : `${name} ${fg(C.label, label)}`;
-		if (detail !== "full") return `${head} ${fg(alert ? C.crit : levelColor(w.pct), pct)}`;
+		if (detail !== "full") return `${head} ${fg(level ? levelTint(level) : levelColor(w.pct), pct)}`;
 		let text = `${head} ${fg(levelColor(w.pct), pct)}`;
 		const t = trendText(w);
-		if (t) {
-			const rate = t.text.split(" · ")[0];
-			text += ` ${fg(t.danger ? C.crit : C.dim, t.danger ? `${rate} ${etaText(w.trend!.eta!)} 소진` : rate)}`;
-		}
+		if (t) text += ` ${fg(levelTint(t.level), t.short)}`;
 		if (r.cause) text += ` ${fg(C.warn, r.cause)}`;
 		else if (r.resolved) text += ` ${fg(C.dim, `급증 멈춤 ${hm(r.resolved.at)}`)}`;
 		if (r.effect) text += ` ${fg(r.effect.color, r.effect.short)}`;
@@ -473,7 +485,7 @@ class QuotaPanel {
 				out.push(win(label, w, j === 0));
 				// 소모 속도가 있을 때만 한 줄 더 표시. 리셋 전에 다 쓸 속도면 빨간색
 				const t = w && trendText(w);
-				if (t) out.push(line(`${" ".repeat(7)}${fg(t.danger ? C.crit : C.dim, t.text)}`));
+				if (t) out.push(line(`${" ".repeat(7)}${fg(levelTint(t.level), t.text)}`));
 			});
 			if (r.cause) {
 				this.whyLines.set(out.length, r);
@@ -590,11 +602,20 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	/**
+	 * 지금 로그인한 계정(해시). 표본·턴·급증·조치 효과는 계정마다 따로 다룸. 같은 기기에서 다른 계정으로
+	 * 로그인하면 사용률이 이어지지 않아, 섞이면 속도와 급증이 엉뚱하게 계산됨. 모르면 null(계정을 모르는 표본만 씀)
+	 */
+	const acctOf = (id: ProviderId): string | null =>
+		(lastStatus ?? withStore((s) => s.getMeta<Status>("status")))?.rows.find((r) => r.id === id)?.account ?? null;
+	/** meta 키에 붙일 계정 꼬리표 */
+	const keyOf = (id: ProviderId) => `${id}:${acctOf(id) ?? "-"}`;
+
+	/**
 	 * 사용률을 볼 구간. 최근 5시간에 5h 표본이 있으면 5h, 없으면(7d만 있는 요금제이거나 5h 구간이 시작되지 않음) 7d.
 	 * 5h만 보던 때는 7d만 있는 계정에서 급증을 잡지 못하고, 24시간 속도로 정한 '소진 예상'만 원인 표시를 띄웠음
 	 */
 	const windowOf = (id: ProviderId, at = Date.now()): WindowKey =>
-		withStore((s) => (s.samples(id, "5h", at - 5 * 3600_000).length ? "5h" : "7d")) ?? "5h";
+		withStore((s) => (s.samples(id, "5h", at - 5 * 3600_000, acctOf(id)).length ? "5h" : "7d")) ?? "5h";
 
 	const buildReport = (id: ProviderId, from: number, to: number): Report | undefined =>
 		withStore((s) => {
@@ -604,8 +625,8 @@ export default function (pi: ExtensionAPI) {
 				name: PROVIDERS.find((p) => p.id === id)?.name ?? id,
 				from,
 				to,
-				turns: s.turnsBetween(from, to, id),
-				samples: s.samples(id, window, from).filter((x) => x.at <= to),
+				turns: s.turnsBetween(from, to, id, acctOf(id) ?? undefined),
+				samples: s.samples(id, window, from, acctOf(id)).filter((x) => x.at <= to),
 				window,
 				currentSession: currentSession(),
 			});
@@ -618,8 +639,8 @@ export default function (pi: ExtensionAPI) {
 	const INCIDENT_GAP = 30 * 60_000;
 	/** 멈춘 급증과 끝난 측정 결과를 패널에 남겨 두는 시간 */
 	const RECENT = 3 * 3600_000;
-	const incidentOf = (id: ProviderId) => withStore((s) => s.getMeta<Incident>(`incident:${id}`) ?? undefined);
-	const markOf = (id: ProviderId) => withStore((s) => s.getMeta<Mark | null>(`mark:${id}`) ?? undefined);
+	const incidentOf = (id: ProviderId) => withStore((s) => s.getMeta<Incident>(`incident:${keyOf(id)}`) ?? undefined);
+	const markOf = (id: ProviderId) => withStore((s) => s.getMeta<Mark | null>(`mark:${keyOf(id)}`) ?? undefined);
 
 	/**
 	 * 조치 전후를 다시 계산함. 두 구간을 같은 단위(달러 또는 가중 토큰)로 맞추려고
@@ -629,15 +650,16 @@ export default function (pi: ExtensionAPI) {
 		withStore((s) => {
 			const id = m.provider;
 			const to = Math.max(m.at, Math.min(now, m.until));
-			const priced = isPriced(s.turnsBetween(m.baseline.from, to, id));
+			const account = m.account ?? undefined;
+			const priced = isPriced(s.turnsBetween(m.baseline.from, to, id, account));
 			const metrics = (from: number, upto: number) =>
 				measure({
 					provider: id,
 					name: m.name,
 					from,
 					to: upto,
-					turns: s.turnsBetween(from, upto, id),
-					samples: s.samples(id, m.window, from),
+					turns: s.turnsBetween(from, upto, id, account),
+					samples: s.samples(id, m.window, from, m.account ?? null),
 					priced,
 					focusKey: m.focus?.key,
 					window: m.window,
@@ -672,6 +694,7 @@ export default function (pi: ExtensionAPI) {
 			until: now + ms,
 			memo: memo || undefined,
 			createdIn: currentSession(ctx),
+			account: acctOf(id),
 			window,
 			fromIncident,
 			focus: top && top.cost > 0 ? { key: top.key, label: top.label } : undefined,
@@ -682,7 +705,7 @@ export default function (pi: ExtensionAPI) {
 		if (!ev) return undefined;
 		const mark: Mark = { ...draft, baseline: ev.before };
 		const ok = withStore((s) => {
-			s.setMeta(`mark:${id}`, mark);
+			s.setMeta(`mark:${keyOf(id)}`, mark);
 			return true;
 		});
 		if (!ok) return undefined;
@@ -701,17 +724,17 @@ export default function (pi: ExtensionAPI) {
 			if (!m || m.result || now < m.until || ingestedAt < m.until) continue;
 			if (m.createdIn !== currentSession() && now < m.until + 3 * 60_000) continue;
 			const settled = withStore((s) => {
-				if (!s.tryLease(`mark:${p.id}`, 60_000)) return undefined;
+				if (!s.tryLease(`mark:${keyOf(p.id)}`, 60_000)) return undefined;
 				try {
-					const fresh = s.getMeta<Mark | null>(`mark:${p.id}`);
+					const fresh = s.getMeta<Mark | null>(`mark:${keyOf(p.id)}`);
 					if (!fresh || fresh.result || fresh.at !== m.at) return undefined;
 					const ev = evaluate(fresh, now);
 					if (!ev) return undefined;
 					const done: Mark = { ...fresh, baseline: ev.before, result: { after: ev.after, verdict: ev.verdict, at: now } };
-					s.setMeta(`mark:${p.id}`, done);
+					s.setMeta(`mark:${keyOf(p.id)}`, done);
 					return done;
 				} finally {
-					s.release(`mark:${p.id}`);
+					s.release(`mark:${keyOf(p.id)}`);
 				}
 			});
 			if (!settled?.result) continue;
@@ -758,7 +781,7 @@ export default function (pi: ExtensionAPI) {
 	const alertedAt = new Map<ProviderId, number>();
 
 	/**
-	 * 급증(최근 15분에 5h 사용률 +5%p 이상, 5h가 없으면 최근 1시간에 7d 사용률 +2%p 이상)이 이어지는 동안만 최근 1시간을 진단해 패널에 원인을 표시하고,
+	 * 급증(최근 15분에 5h 사용률 +5%p 이상, 5h가 없으면 최근 1시간에 7d 사용률 +3%p 이상)이 이어지는 동안만 최근 1시간을 진단해 패널에 원인을 표시하고,
 	 * 급증 구간(시작·마지막 시각과 원인)을 meta에 남김. 급증이 멈추면 원인 대신 '급증 멈춤'을 흐린 색으로 보여 줌.
 	 * 리셋 전에 소진될 속도는 사용률을 빨간색으로 칠하기만 하고 원인을 붙이지 않음(조치 뒤에도 지난 패턴이 계속 남아 보이던 문제).
 	 * 알림은 이 세션이 그 구간 비용의 20% 이상을 차지할 때만 띄움. 모든 pi가 동시에 알리지 않고, 원인을 만든 세션에서만 알림
@@ -767,7 +790,7 @@ export default function (pi: ExtensionAPI) {
 		if (row.error) return;
 		const window: WindowKey = row.h5 ? "5h" : "7d";
 		const { rise, span } = SURGE[window];
-		const recent = withStore((s) => s.samples(row.id, window, now - span)) ?? [];
+		const recent = withStore((s) => s.samples(row.id, window, now - span, row.account ?? null)) ?? [];
 		const surge = (riseOf(recent) ?? 0) >= rise;
 		if (!surge) {
 			const inc = incidentOf(row.id);
@@ -784,9 +807,10 @@ export default function (pi: ExtensionAPI) {
 		row.cause = label;
 		// 잠깐 멈춘 뒤 다시 오르면 같은 급증으로 보고 시작 시각을 유지함
 		withStore((s) => {
-			const prev = s.getMeta<Incident>(`incident:${row.id}`);
+			const key = `incident:${row.id}:${row.account ?? "-"}`;
+			const prev = s.getMeta<Incident>(key);
 			const start = prev && now - prev.lastSeen < INCIDENT_GAP ? prev.start : now;
-			s.setMeta(`incident:${row.id}`, { start, lastSeen: now, label } satisfies Incident);
+			s.setMeta(key, { start, lastSeen: now, label } satisfies Incident);
 		});
 
 		const mine = report.sessions.find((s) => s.current);
@@ -811,8 +835,8 @@ export default function (pi: ExtensionAPI) {
 				const prop = key === "5h" ? "h5" : "d7";
 				const w = row[prop];
 				if (!w) continue;
-				const samples = withStore((s) => s.samples(r.id, key, now - TREND[key].span)) ?? [];
-				row[prop] = { pct: w.pct, resetAt: w.resetAt, trend: trendOf(samples, w, key) };
+				const samples = withStore((s) => s.samples(r.id, key, now - recentSpan(key), r.account ?? null)) ?? [];
+				row[prop] = { pct: w.pct, resetAt: w.resetAt, trend: trendOf(samples, w, key, now) };
 			}
 			diagnose(row, now);
 			if (!row.error) row.effect = effectOf(row.id, now);
@@ -830,8 +854,11 @@ export default function (pi: ExtensionAPI) {
 			s.transaction(() => {
 				for (const r of status.rows) {
 					if (r.error) continue;
-					if (r.h5) s.addSample(r.id, "5h", status.fetchedAt, r.h5.pct, r.h5.resetAt);
-					if (r.d7) s.addSample(r.id, "7d", status.fetchedAt, r.d7.pct, r.d7.resetAt);
+					for (const [key, w] of [["5h", r.h5], ["7d", r.d7]] as const) {
+						if (!w) continue;
+						s.addSample(r.id, key, status.fetchedAt, w.pct, w.resetAt, r.account ?? null);
+						if (r.account) s.adoptSamples(r.id, key, w.resetAt, r.account);
+					}
 				}
 				s.setMeta("status", status);
 			}),
@@ -892,7 +919,9 @@ export default function (pi: ExtensionAPI) {
 			if (!force && Date.now() - (s.getMeta<number>("ingested_at") ?? 0) < 50_000) return undefined;
 			if (!s.tryLease("ingest", 120_000)) return undefined;
 			try {
-				const r = s.ingest();
+				// 최근 턴에 지금 로그인한 계정을 붙여, 계정을 바꾼 뒤 진단에 이전 계정의 턴이 섞이지 않게 함
+				const accounts = Object.fromEntries(PROVIDERS.map((p) => [p.id, acctOf(p.id) ?? undefined]));
+				const r = s.ingest(undefined, accounts);
 				if (!r.more) {
 					s.prune();
 					// 세션 기록을 끝까지 수집한 시각. 원인 진단은 이 값이 최근일 때만 함

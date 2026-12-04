@@ -7,11 +7,12 @@ import { analyze, riseOf } from "./diagnose.ts";
 
 /**
  * span 안에 사용률이 rise만큼 오르면 '급증'(패널의 원인 표시, 알림, 재발 판정에 같이 씀).
- * 5h 구간이 없는 계정(7d만 있는 요금제)은 7d로 봄. 7d는 1% 단위로 움직이고 평소 1시간에 1%p 안쪽이므로 1시간에 2%p를 급증으로 봄
+ * 5h 구간이 없는 계정(7d만 있는 요금제)은 7d로 봄. 7일 기록에서 활동 1시간 평균이 0.7~1.4%p라 +2%p는 평소 작업에도
+ * 활동 시간의 10~30%를 급증으로 잡았음. +3%p면 그 비율이 1~4%로 줄고, 6시간에 +24%p 같은 실제 폭증은 그대로 잡힘
  */
 export const SURGE: Record<WindowKey, { rise: number; span: number }> = {
 	"5h": { rise: 5, span: 15 * 60_000 },
-	"7d": { rise: 2, span: 60 * 60_000 },
+	"7d": { rise: 3, span: 60 * 60_000 },
 };
 /** 조치 후 이만큼은 지나야 판정함(그 전에는 '측정 중') */
 export const MIN_OBSERVE = 20 * 60_000;
@@ -67,6 +68,8 @@ export type Mark = {
 	/** 측정이 끝나는 시각 */
 	until: number;
 	memo?: string;
+	/** 표시를 만들 때 로그인한 계정(해시). 판정할 때 그 계정의 표본과 턴만 씀 */
+	account?: string | null;
 	/** 사용률을 볼 구간. 5h가 없는 계정은 7d */
 	window: WindowKey;
 	/** 표시를 만든 pi 세션. 끝났을 때 이 세션에서 알림 */

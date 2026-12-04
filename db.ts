@@ -1,6 +1,6 @@
 /**
  * 사용 이력 저장소(~/.pi/agent/quota-panel.db).
- * - quota_samples: 사용량 API에서 받은 5h·7d 사용률 표본
+ * - quota_samples: 사용량 API에서 받은 5h·7d 사용률 표본(account: 계정 식별값의 해시. 다른 계정의 표본이 섞이지 않게 함)
  * - turns: pi 세션 JSONL에서 모은 턴별 토큰·비용(대화 내용은 저장하지 않음)
  * - file_offsets: 세션 파일마다 어디까지 읽었는지(증분 수집)
  * - lease: 여러 pi 프로세스 가운데 한 곳만 API 조회·수집을 하도록 잡는 임대
@@ -16,6 +16,8 @@ const SCHEMA_VERSION = 1;
 const RETENTION_MS = 60 * 24 * 3600_000;
 /** 한 번의 수집에서 읽는 최대 바이트. 동기 API가 pi를 멈추는 시간을 제한함 */
 const INGEST_BUDGET = 8 * 1024 * 1024;
+/** 수집할 때 이 시간 안의 턴에만 지금 로그인한 계정을 붙임(수집은 1분마다 돌므로 넉넉함) */
+const ACCOUNT_TAG_MS = 15 * 60_000;
 
 export const dbFile = join(homedir(), ".pi/agent/quota-panel.db");
 export const sessionsDir = join(homedir(), ".pi/agent/sessions");
@@ -104,34 +106,57 @@ export class Store {
 	}
 
 	// ── 사용률 표본 ──
-	addSample(provider: string, window: WindowKey, at: number, pct: number, resetsAt: number) {
+	addSample(provider: string, window: WindowKey, at: number, pct: number, resetsAt: number, account: string | null = null) {
 		this.db
 			.prepare(
-				`INSERT OR IGNORE INTO quota_samples(provider, window, fetched_at, used_pct, resets_at, host)
-				 VALUES (?, ?, ?, ?, ?, ?)`,
+				`INSERT OR IGNORE INTO quota_samples(provider, window, fetched_at, used_pct, resets_at, host, account)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			)
-			.run(provider, window, at, pct, Number.isFinite(resetsAt) ? resetsAt : null, hostname());
+			.run(provider, window, at, pct, Number.isFinite(resetsAt) ? resetsAt : null, hostname(), account);
 	}
 
-	samples(provider: string, window: WindowKey, since: number): Sample[] {
+	/**
+	 * 계정을 모르는 표본(계정 구분 전 버전이나 아직 /reload하지 않은 프로세스가 쓴 표본) 가운데 리셋 시각이
+	 * 같은 창의 표본을 이 계정 것으로 붙임. 계정마다 창이 시작된 시각이 달라 리셋 시각이 1시간 안으로 겹치는
+	 * 다른 계정은 사실상 없으므로, 업데이트 직후에도 지난 표본으로 최근 속도와 급증을 계속 볼 수 있음
+	 */
+	adoptSamples(provider: string, window: WindowKey, resetsAt: number, account: string) {
+		if (!Number.isFinite(resetsAt)) return;
+		this.db
+			.prepare(
+				`UPDATE quota_samples SET account = ? WHERE provider = ? AND window = ? AND account IS NULL
+				 AND resets_at IS NOT NULL AND ABS(resets_at - ?) < 3600000`,
+			)
+			.run(account, provider, window, resetsAt);
+	}
+
+	/**
+	 * 한 계정의 표본만 돌려줌. account가 null이면 계정을 모르는 표본(이전 버전이 쓴 표본 등)만.
+	 * 같은 기기에서 다른 계정으로 로그인하면 사용률이 이어지지 않으므로, 속도·급증 계산에 섞이면 안 됨
+	 */
+	samples(provider: string, window: WindowKey, since: number, account: string | null): Sample[] {
 		return (
 			this.db
 				.prepare(
 					`SELECT fetched_at AS at, used_pct AS pct FROM quota_samples
-					 WHERE provider = ? AND window = ? AND fetched_at >= ? ORDER BY fetched_at`,
+					 WHERE provider = ? AND window = ? AND fetched_at >= ? AND account IS ? ORDER BY fetched_at`,
 				)
-				.all(provider, window, since) as Sample[]
+				.all(provider, window, since, account) as Sample[]
 		).map((r) => ({ at: Number(r.at), pct: Number(r.pct) }));
 	}
 
-	/** 기간 안의 턴. provider를 주면 그 공급자의 턴만 */
-	turnsBetween(from: number, to: number, provider?: string): TurnRow[] {
+	/**
+	 * 기간 안의 턴. provider를 주면 그 공급자의 턴만. account를 주면 그 계정으로 수집한 턴과
+	 * 계정을 모르는 턴(계정 구분 전에 수집했거나, 수집 당시 계정을 알 수 없던 턴)만
+	 */
+	turnsBetween(from: number, to: number, provider?: string, account?: string): TurnRow[] {
 		const sql = `SELECT session_file AS sessionFile, ts, project, agent, kind, provider, model, input, output,
 			cache_read AS cacheRead, cache_write AS cacheWrite, cost, cost_input AS costInput, cost_output AS costOutput,
 			cost_cache_read AS costCacheRead, cost_cache_write AS costCacheWrite, tools
-			FROM turns WHERE ts >= ? AND ts <= ?${provider ? " AND provider = ?" : ""} ORDER BY ts`;
+			FROM turns WHERE ts >= ? AND ts <= ?${provider ? " AND provider = ?" : ""}${account ? " AND (account = ? OR account IS NULL)" : ""} ORDER BY ts`;
 		const args: (string | number)[] = [from, to];
 		if (provider) args.push(provider);
+		if (account) args.push(account);
 		return (this.db.prepare(sql).all(...args) as TurnRow[]).map((r) => ({ ...r, ts: Number(r.ts) }));
 	}
 
@@ -149,9 +174,12 @@ export class Store {
 	// ── 세션 수집 ──
 	/**
 	 * 세션 JSONL에서 새로 추가된 줄만 읽어 turns에 넣음. 한 번에 INGEST_BUDGET 바이트까지만 읽고,
-	 * 남은 분량은 다음 호출에서 이어서 읽음. more가 true면 아직 읽지 않은 분량이 남아 있음
+	 * 남은 분량은 다음 호출에서 이어서 읽음. more가 true면 아직 읽지 않은 분량이 남아 있음.
+	 * accounts(공급자 → 지금 로그인한 계정)를 주면 최근 턴에 계정을 붙임. 세션 기록에는 계정이 없으므로,
+	 * 수집 시점과 가까운 턴(ACCOUNT_TAG_MS 안)만 지금 계정으로 보고, 오래된 턴은 비워 둠
 	 */
-	ingest(dir = sessionsDir): { added: number; more: boolean } {
+	ingest(dir = sessionsDir, accounts: Record<string, string | undefined> = {}): { added: number; more: boolean } {
+		const tagSince = Date.now() - ACCOUNT_TAG_MS;
 		const files = listSessionFiles(dir);
 		const offsets = new Map(
 			(this.db.prepare("SELECT session_file, offset, project, agent FROM file_offsets").all() as {
@@ -164,8 +192,8 @@ export class Store {
 		const insertTurn = this.db.prepare(
 			`INSERT OR IGNORE INTO turns(session_file, entry_id, ts, project, agent, kind, provider, model,
 				input, output, cache_read, cache_write, reasoning, cost, cost_input, cost_output, cost_cache_read,
-				cost_cache_write, stop_reason, duration_ms, tools)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				cost_cache_write, stop_reason, duration_ms, tools, account)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		);
 		const saveOffset = this.db.prepare(
 			`INSERT INTO file_offsets(session_file, offset, mtime, project, agent) VALUES (?, ?, ?, ?, ?)
@@ -256,6 +284,7 @@ export class Store {
 						turn.stopReason,
 						turn.durationMs,
 						turn.tools,
+						(turn.ts >= tagSince && turn.provider ? accounts[turn.provider] : undefined) ?? null,
 					);
 					added += Number(r.changes);
 				}
@@ -390,6 +419,7 @@ CREATE TABLE IF NOT EXISTS quota_samples (
 	used_pct REAL NOT NULL,
 	resets_at INTEGER,
 	host TEXT NOT NULL,
+	account TEXT,
 	PRIMARY KEY (provider, window, fetched_at)
 );
 CREATE TABLE IF NOT EXISTS turns (
@@ -414,6 +444,7 @@ CREATE TABLE IF NOT EXISTS turns (
 	stop_reason TEXT,
 	duration_ms INTEGER,
 	tools TEXT,
+	account TEXT,
 	PRIMARY KEY (session_file, entry_id)
 );
 CREATE INDEX IF NOT EXISTS turns_ts ON turns(ts);
@@ -425,6 +456,27 @@ CREATE TABLE IF NOT EXISTS file_offsets (
 	agent TEXT
 );
 `;
+
+/**
+ * 비어 있어도 되는 열은 SCHEMA_VERSION을 올리지 않고 추가함. 버전을 올리면 아직 /reload하지 않은
+ * 이전 버전 프로세스가 DB를 열지 못해 저마다 API를 부르게 되기 때문. 이전 버전은 이 열을 모르고
+ * 비워 둔 채로 쓰며, 그 표본은 계정을 모르는 표본으로 취급됨
+ */
+const EXTRA_COLUMNS: [table: string, column: string][] = [
+	["quota_samples", "account"],
+	["turns", "account"],
+];
+function addColumns(db: DatabaseSync) {
+	for (const [table, column] of EXTRA_COLUMNS) {
+		const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+		if (cols.some((c) => c.name === column)) continue;
+		try {
+			db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+		} catch {
+			// 다른 프로세스가 같은 순간에 추가했으면 이미 있다는 오류가 남
+		}
+	}
+}
 
 export function openStore(file = dbFile): Store | undefined {
 	const sqlite = loadSqlite();
@@ -447,6 +499,7 @@ export function openStore(file = dbFile): Store | undefined {
 			db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 			db.exec("COMMIT");
 		}
+		addColumns(db);
 		return new Store(db);
 	} catch {
 		try {

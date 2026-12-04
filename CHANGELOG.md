@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- The burn rate is the larger of the average since the window started and the rate over the last seventh of the window (24 hours for 7d), instead of the first-to-last slope over the last 6 hours (30 minutes for 5h). Integer steps over a busy hour or two no longer project as running out days early: replaying a week of four machines' history, the share of time shown red fell from 25% to 0–13%, and the error of the usage expected at the reset in finished windows from 12–35 points to about 4.
+- Three levels by the usage expected at the reset: dim below 95% (`리셋 때 ≈83%`), orange from 95% (`리셋 때 ≈100%`), red from 110% (`4일 3시간 뒤 소진`). The short usage line colors the percentage the same way.
+- Spikes on accounts without a 5-hour window need +3 points within an hour (was +2, which an ordinary working hour of 0.7–1.4 points often reached).
+- Samples, turns, spike records and effect measurements are kept per account (a hash of the Claude profile id or the Codex account and user id), so another login on the same machine never feeds the rate or the diagnosis. Older samples join the account whose window has the same reset time.
+- Claude usage uses `utilization_precise` (one decimal) and Codex the absolute `reset_at`.
+- The new `account` columns are added without bumping the schema version, so pi sessions that have not been reloaded yet keep sharing the database.
+
 ## 0.7.3
 
 - When the running session holds older pi-quota-panel code than the checkout (after a `git pull`), a line above the editor says so: `updated on disk, /reload to use: pi-quota-panel <old>→<new>`. pi reads extensions only at start and on `/reload`, not on `/new` or `/resume`. `updates.ts` is shared unchanged with the other pi-* extensions, which draw the same single line.

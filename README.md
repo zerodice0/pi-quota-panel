@@ -6,7 +6,7 @@ A [pi](https://github.com/earendil-works/pi) extension that shows a small overla
 ╭─ 사용 한도 ──────────────── 방금 갱신 ─╮
 │                                        │
 │ Claude 5h  █████░░░░░░░  38%  ↻ 3h59m  │
-│        +18%/h · 19:34 소진 예상        │
+│        +18%/h · 19:34 소진             │
 │        7d  █████░░░░░░░  45%  ↻ 1d23h  │
 │        +15%/일 · 리셋까지 여유         │
 │        원인: 큰 컨텍스트 반복          │
@@ -38,7 +38,7 @@ The panel starts hidden. Collection, the usage line under the editor and spike w
 Claude 5h 42% +22%/h 19:01 소진 큰 컨텍스트 반복 · Codex 7d 77%
 ```
 
-The usage line shows each account's 5-hour usage (7-day when there is no 5-hour window), the burn rate while it is rising, the projected exhaustion time when the window would run out before it resets, and the cause of a spike. Below 100 columns (phones, split panes) it only shows the usage, colored red when a window would run out before it resets or usage is spiking (`Claude 7d 19% · Codex 7d 78%`). Click it to open or close the panel (fullscreen mode; otherwise use the shortcut).
+The usage line shows each account's 5-hour usage (7-day when there is no 5-hour window), the burn rate while it is rising, the outlook when it is tight (`리셋 때 ≈98%` in orange) or would run out before the reset (`4일 3시간 뒤 소진` in red), and the cause of a spike. Below 100 columns (phones, split panes) it only shows the usage, colored red when a window would run out before it resets or usage is spiking and orange when it is tight (`Claude 7d 19% · Codex 7d 78%`). Click it to open or close the panel (fullscreen mode; otherwise use the shortcut).
 
 | Action | How |
 |---|---|
@@ -62,21 +62,31 @@ The panel is hidden when the terminal is too narrow to fit it (44 columns).
 
 ## Burn rate and history
 
-Under each window the panel shows how fast it is being used: the last 30 minutes for the 5-hour window (`%/h`) and the last 6 hours for the 7-day window (`%/일`). The spans are short on purpose, so the rate drops soon after a fix instead of carrying the spike for an hour or a day. If the window would run out before it resets at that pace, the line turns red and shows when it runs out: the time if it is today (`19:34 소진`), otherwise how long from now, rounded down so it can be compared with the reset time (`9시간 뒤 소진`, `4일 3시간 뒤 소진`); otherwise it reads `리셋까지 여유`. The line appears once there are enough samples (10 minutes for 5h, 2 hours for 7d).
+Under each window the panel shows the pace (`%/h` for 5h, `%/일` for 7d) and the usage expected at the reset. The pace is the larger of the average since the window started and the rate over the last seventh of the window (24 hours for 7d, about 43 minutes for 5h), so one busy hour is not stretched over the remaining days and the nights in between are counted:
+
+| Expected at reset | Shown as |
+|---|---|
+| under 95% | dim `+12%/일 · 리셋 때 ≈83%` |
+| 95–110% | orange `+14%/일 · 리셋 때 ≈100%` (tight) |
+| 110% or more | red `+18%/일 · 4일 3시간 뒤 소진`: the time if it is today, otherwise hours or days from now, rounded down |
+
+The line appears once a seventh of the window has passed (24 hours for 7d), or earlier when the window is already 30% used. Replaying a week of four machines' history, the old rule (first-to-last slope over 6 hours) turned the usage red for 25% of the week; this one for 0–13%, and orange mostly in the windows that really ended at 89–95%.
+
+Claude's usage is read with one decimal (`utilization_precise`) and Codex's reset time from `reset_at`, so the pace does not jump with integer steps or drift by a few seconds per fetch.
 
 History lives in a small SQLite database, `~/.pi/agent/quota-panel.db`, through Node's built-in `node:sqlite` (no extra dependency):
 
-- `quota_samples`: every 5h/7d utilization the panel fetched.
-- `turns`: per-turn token counts and cost collected incrementally from pi's session logs (`~/.pi/agent/sessions`, subagent runs included). Message content is never stored.
+- `quota_samples`: every 5h/7d utilization the panel fetched, tagged with a hash of the logged-in account (Claude profile id, Codex account and user id). Rates, spikes and effect measurements only use the current account's samples, so logging in to another account on the same machine does not mix the two. Samples written before the tag existed are adopted by the account whose window has the same reset time.
+- `turns`: per-turn token counts and cost collected incrementally from pi's session logs (`~/.pi/agent/sessions`, subagent runs included). Message content is never stored. Session logs do not name the account, so turns collected within 15 minutes of happening get the account logged in at that time; older ones stay untagged and count for whichever account is current.
 - `lease`: several pi sessions on one machine share the database. Every TUI session runs the timers, but a lease plus a freshness check (`meta.status` for the usage fetch, `meta.ingested_at` for the session logs) means the usage API is called once every 3 minutes and the session logs are scanned once a minute per machine, however many panes are open. RPC, JSON and print runs (for example subagent children) never start the collector.
 
 Records older than 60 days are removed. If `node:sqlite` is unavailable the panel still works, without the burn rate. The database only covers this machine; usage from other machines or from Claude Code / Codex CLI counts against the same limits but is not in the logs.
 
 ## Finding the cause of a spike
 
-While usage is spiking (the 5-hour usage rose 5 points or more within 15 minutes; for accounts without a 5-hour window, the 7-day usage rose 2 points or more within an hour), the panel analyzes the last hour of this machine's pi sessions and adds a `원인:` line with the main pattern (also shown in the usage line while the panel is hidden). If the current session accounts for at least 20% of that hour's cost, it also shows a warning with the action to take (at most once every 30 minutes per account).
+While usage is spiking (the 5-hour usage rose 5 points or more within 15 minutes; for accounts without a 5-hour window, the 7-day usage rose 3 points or more within an hour), the panel analyzes the last hour of this machine's pi sessions and adds a `원인:` line with the main pattern (also shown in the usage line while the panel is hidden). If the current session accounts for at least 20% of that hour's cost, it also shows a warning with the action to take (at most once every 30 minutes per account).
 
-Once the spike stops, the cause line turns into a dim `급증 멈춤 14:32 · 동시 실행` for three hours, so the panel no longer looks like the problem is still going on. A window that would run out before it resets only turns the usage red; it does not add a cause.
+Once the spike stops, the cause line turns into a dim `급증 멈춤 14:32 · 동시 실행` for three hours, so the panel no longer looks like the problem is still going on. A window that would run out before it resets only colors the usage; it does not add a cause.
 
 `/quota why` opens the full analysis: the usage rise, the main cause and the action, other causes, the top sessions (the current one is marked), the cost split, context size, models and tools. `tab` switches accounts, `←`/`→` change the range, `esc` closes it.
 

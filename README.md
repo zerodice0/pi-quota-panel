@@ -171,12 +171,14 @@ ssh HOST 'python3 - --since 2026-12-08' < scripts/ctx_probe_report.py
 Prices are per session and model (`cost.X / usage.X`). The removed content is assumed to stay in the context until the
 next compaction, so its cost is `tokens x (cacheWrite + cacheRead x requests left)`:
 
-- `idle-compact`: compares the next request's cacheWrite cost with what it would have cost without the compaction, minus the
+- `idle-compact`: compares the next request's resend cost (cacheWrite + input, because models such as OpenAI/Codex record
+  cacheWrite as 0 and bill the resent prompt as input) with what it would have cost without the compaction, minus the
   summary cost. The prompt cache lives one hour after its last use, so the gap from the last activity before the compaction
-  to the next request decides: over one hour the baseline is a full rewrite (`tokensBefore x cacheWrite`); within it the
-  baseline is a cache read (`tokensBefore x cacheRead`), which usually makes the compaction a loss (`withinCacheLifetime`
+  to the moment that request was sent (the user message or tool result before it, not the stored response) decides: over one hour the baseline is a full rewrite (`tokensBefore x cacheWrite`, or the input price for a model
+  with no cacheWrite price); within it the baseline is a cache read (`tokensBefore x cacheRead`), which usually makes the compaction a loss (`withinCacheLifetime`
   counts those; an unknown gap is counted as within, and in `gapUnknown`). Without a later request only the summary cost
-  counts. Idle gaps over one hour that still rewrote the cache are listed as misses.
+  counts. The one-hour cache lifetime is assumed for every model (stated in the output's `assumptions`); a `cache_warm`
+  usage entry counts as a use. Idle gaps over one hour that still rewrote the cache are listed as misses.
 - `bash-cap`: `(originalBytes - keptBytes) / bytesPerToken` resident as above, minus later `read`/`bash` calls on `fullOutputPath`
   (result sizes are bytes, so they use `bytesPerToken` too, as do the goal-file reads and the lesson follow-ups below).
   `--bytes-per-token auto` (default) uses the median over the sessions' turns that added one large bash result.

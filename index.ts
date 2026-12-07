@@ -1488,7 +1488,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// bash 결과 상한(항목 2): 끝부분만 남기고 전체는 임시 파일에 둔다. 컬렉터와 달리 프로세스마다 자기 컨텍스트를
+	// bash 결과 상한: 끝부분만 남기고 전체는 임시 파일에 둔다. 컬렉터와 달리 프로세스마다 자기 컨텍스트를
 	// 줄이는 일이라 서브에이전트 자식(RPC/print)에서도 켠다. PI_CTX_BASH_CAP=0이면 끈다(확장을 읽을 때 한 번 읽음).
 	const capConfig = readCapConfig();
 	if (capConfig.enabled) {

@@ -280,29 +280,39 @@ def item_idle(sessions, gp, since):
                 continue
             res["doneWithLaterRequest"] += 1
             price = price_at(s, e["i"], gp)
-            actual_cw_cost = nxt["c_cw"] if nxt["c_cw"] or not nxt["cw"] else nxt["cw"] * price["cw"]
+            # What the compacted context cost to send again: cacheWrite for models that report it, input for models that
+            # bill the first send of a prompt as plain input and record cacheWrite as 0.
+            resend_cost = nxt["c_cw"] if nxt["c_cw"] or not nxt["cw"] else nxt["cw"] * price["cw"]
+            resend_cost += nxt["c_in"]
+            resend_tokens = nxt["cw"] + nxt["in"]
             # The prompt cache lives HOUR after its last use. Without the compaction the next request would have paid a
-            # full rewrite (cacheWrite) only if it came later than that; earlier it would have paid a cheap cacheRead of
-            # the whole context, so the compaction (summary + rewrite of the compacted context) was a loss.
-            last_t = next((x["t"] for x in reversed(s.ev[:e["i"]]) if x["k"] in ("req", "result", "user") and x["t"]), None)
-            gap = nxt["t"] - last_t if nxt["t"] and last_t else None
+            # full rewrite (price["cw"], which is the input price for a model without a cacheWrite price) only if it came
+            # later than that; earlier it would have paid a cheap cacheRead of the whole context, so the compaction
+            # (summary + resend of the compacted context) was a loss. The request goes out when the user message or tool
+            # result before the response arrives, not when the response is stored, and never before the compaction itself.
+            last_t = next((x["t"] for x in reversed(s.ev[:e["i"]]) if (x["k"] in ("req", "result", "user") or
+                          (x["k"] == "usage" and x.get("kind") == "cache_warm")) and x["t"]), None)
+            sent_t = next((x["t"] for x in reversed(s.ev[:nxt["i"]]) if x["k"] in ("result", "user") and x["t"]), None) or nxt["t"]
+            if sent_t and e["t"]:
+                sent_t = max(sent_t, e["t"])
+            gap = sent_t - last_t if sent_t and last_t else None
             if gap is None:
                 res["gapUnknown"] += 1  # unknown gap: assume the cache was still alive (the conservative reading)
             if gap is not None and gap > HOUR:
                 res["afterCacheExpiry"] += 1
-                gross = before * price["cw"] - actual_cw_cost
-                res["savedTokens"] += before - nxt["cw"]
+                gross = before * price["cw"] - resend_cost
+                res["savedTokens"] += before - resend_tokens
             else:
                 if gap is not None:
                     res["withinCacheLifetime"] += 1
-                gross = before * price["cr"] - actual_cw_cost
+                gross = before * price["cr"] - resend_cost
             res["grossSavedUsd"] += gross
             res["savedUsd"] += gross - sc
         # idle > 1h full rewrites that still happened
         prev = None  # last request/result event before the current request
         prev_prompt = 0.0
         for e in s.ev:
-            if e["k"] == "result":
+            if e["k"] == "result" or (e["k"] == "usage" and e.get("kind") == "cache_warm"):
                 prev = e
             elif e["k"] == "req":
                 last = prev
@@ -564,7 +574,7 @@ def build(args):
     cutover = parse_ts(args.project_cutover) if args.project_cutover else None
     if args.project_cutover and cutover is None:
         sys.exit("bad --project-cutover: " + args.project_cutover)
-    pattern = str(Path(args.sessions_dir) / "*" / "*.jsonl") if args.sessions_dir else str(agent_dir() / "sessions" / "*" / "*.jsonl")
+    pattern = str(Path(args.sessions_dir).expanduser() / "*" / "*.jsonl") if args.sessions_dir else str(agent_dir() / "sessions" / "*" / "*.jsonl")
     sessions = []
     for p in sorted(glob.glob(pattern)):
         try:
@@ -590,6 +600,11 @@ def build(args):
         "assumptions": {
             "bytesPerToken": bpt, "bytesPerTokenSource": bpt_src, "charsPerToken": cpt, "calibration": cal,
             "residency": "removed tokens x (cacheWrite price + cacheRead price x requests until the next compaction or session end)",
+            "cacheLifetime": "1 hour for every model (pi's long retention); a session on a shorter cache expires sooner, so "
+                             "afterCacheExpiry can be undercounted there. A cache_warm usage entry counts as a use of the cache.",
+            "idleCompactResend": "cost and tokens of the next request's cacheWrite + input (models that record cacheWrite as 0 "
+                                 "bill the resent prompt as input); the no-compaction baseline is cacheRead within the lifetime, "
+                                 "else the model's cacheWrite price (input price when it has none)",
             "prices": "per session and model: cost / tokens summed over assistant messages",
         },
         "items": {

@@ -96,18 +96,26 @@ export const defaultDeps: CapDeps = {
 };
 
 /**
- * pi가 직접 줄였을 때 본문 끝에 붙이는 "[Showing ... Full output: PATH]" 꼬리표를 뗀다. 비정상 종료 줄
- * ("Command exited with code N" 등)이 꼬리표 뒤에 이어 붙으므로 그 줄은 본문 쪽에 남긴다.
- * 예외로 끝난 결과는 details가 비어 있어 꼬리표가 경로의 유일한 출처다.
+ * pi가 직접 줄였을 때 본문 끝에 붙이는 "[Showing ... Full output: PATH]" 꼬리표를 뗀다. pi가 쓰는 꼬리표 모양
+ * (줄 범위 또는 한 줄 잘림, 저장 경로 또는 저장 실패)과 그 뒤에 붙는 상태 줄("Command exited with code N" 등)만 받아서,
+ * 출력 안에 우연히 같은 모양의 줄이 있어도 꼬리표로 오인하지 않는다. 상태 줄은 본문 쪽에 남긴다.
+ * `thrown`은 abort/timeout/종료 코드 없음으로 끝나 pi가 details를 비운 경우다. 그때는 꼬리표가 경로의 유일한 출처다.
  */
-function splitPiFooter(text: string): { body: string; path?: string } | undefined {
-	const at = text.lastIndexOf("\n\n[Showing ");
-	if (at < 0) return undefined;
-	const m = /^\n\n\[Showing [^\n]*\](\n\n[\s\S]*)?$/.exec(text.slice(at));
-	if (!m) return undefined;
-	const footer = m[0].slice(0, m[0].length - (m[1]?.length ?? 0));
-	const path = /Full output: (.+)\]$/.exec(footer)?.[1];
-	return { body: text.slice(0, at) + (m[1] ?? ""), path };
+const FOOTER_RE =
+	/^\n\n\[Showing (?:lines \d+-\d+ of \d+(?: \([^)\n]*limit\))?|last [^\n]*? of line \d+ \(line is [^)\n]*\))\. (?:Full output: ([^\n]+?)|Could not save the full output: [^\n]*)\](\n\nCommand (exited with code|aborted|timed out after|terminated without an exit code)[^\n]*)?$/;
+
+function splitPiFooter(text: string): { body: string; path?: string; thrown: boolean } | undefined {
+	// 뒤에서부터 "\n\n[Showing " 후보를 차례로 보며 끝까지 꼬리표 모양에 맞는 것만 고른다
+	let at = text.lastIndexOf("\n\n[Showing ");
+	while (at >= 0) {
+		const m = FOOTER_RE.exec(text.slice(at));
+		if (m) {
+			const status = m[2] ?? "";
+			return { body: text.slice(0, at) + status, path: m[1], thrown: m[3] !== undefined && m[3] !== "exited with code" };
+		}
+		at = at > 0 ? text.lastIndexOf("\n\n[Showing ", at - 1) : -1;
+	}
+	return undefined;
 }
 
 function detailsOf(details: unknown): { path?: string; error?: string; totalBytes?: number; totalLines?: number } {
@@ -136,7 +144,11 @@ export function capBashResult(event: BashResultLike, cfg: CapConfig, deps: CapDe
 	const info = detailsOf(event.details);
 	// pi가 전체를 저장하지 못했으면 받은 글이 이미 일부뿐이라 원본을 보존할 수 없다
 	if (info.error) return undefined;
-	const footer = splitPiFooter(received);
+	// 꼬리표는 pi가 실제로 줄였다는 증거(details의 truncation·경로)가 있거나, 예외로 끝나 details가 빈 결과에서만 믿는다.
+	// 그 밖의 같은 모양 줄은 출력 내용이다
+	const found = splitPiFooter(received);
+	const piTruncated = info.totalBytes !== undefined || info.totalLines !== undefined || info.path !== undefined;
+	const footer = found && (piTruncated || found.thrown) ? found : undefined;
 	// 꼬리표는 있는데 경로가 없으면 pi가 전체를 저장하지 못한 것이라 원본을 보존할 수 없다
 	if (footer && !info.path && !footer.path) return undefined;
 	const body = footer ? footer.body : received;

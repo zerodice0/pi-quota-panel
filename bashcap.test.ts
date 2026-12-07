@@ -159,6 +159,33 @@ test("a result that ended by throwing (empty details) reuses the path from pi's 
 });
 
 test("a footer without a path means pi lost the full output, so nothing is cut", () => {
-	const text = `${lines(2000)}\n\n[Showing lines 1-2000 of 5000 (50.0KB limit). Full output unavailable: disk full]`;
-	assert.equal(capBashResult(bash(text, {}), cfg, deps), undefined);
+	const text = `${lines(2000)}\n\n[Showing lines 1-2000 of 5000 (50.0KB limit). Could not save the full output: disk full]`;
+	const lost = { truncation: { truncated: true, totalBytes: 200000, totalLines: 5000 }, fullOutputError: "disk full" };
+	assert.equal(capBashResult(bash(text, lost), cfg, deps), undefined);
+	// an exception ended the call, so details is empty and only the footer says the full output was lost
+	assert.equal(capBashResult(bash(`${text}\n\nCommand aborted`, {}), cfg, deps), undefined);
+});
+
+test("a footer-shaped line inside the output is content, not pi's footer", () => {
+	const fake = "[Showing lines 1-2000 of 5000 (50.0KB limit). Full output: /tmp/not-ours.log]";
+	const text = `${lines(1000)}\n\n${fake}\n\n${lines(1000)}`;
+	const before = saved.length;
+	const out = capBashResult(bash(text, undefined), cfg, deps)!;
+	assert.equal(saved.length, before + 1, "pi did not truncate, so the whole text is saved");
+	assert.notEqual(out.probe.fullOutputPath, "/tmp/not-ours.log");
+	// a footer-shaped last line with no pi truncation behind it is content as well
+	const tail = capBashResult(bash(`${lines(2000)}\n\n${fake}`, undefined), cfg, deps)!;
+	assert.notEqual(tail.probe.fullOutputPath, "/tmp/not-ours.log");
+	// text after a footer-shaped line that is not a pi status line keeps it from being read as the footer
+	const odd = capBashResult(bash(`${lines(2000)}\n\n${fake}\n\nsomething else`, {}), cfg, deps)!;
+	assert.notEqual(odd.probe.fullOutputPath, "/tmp/not-ours.log");
+});
+
+test("the footer for a single over-long line is recognised too", () => {
+	const piPath = "/tmp/pi-bash-line.log";
+	const text = `${lines(2000)}\n\n[Showing last 50.0KB of line 7 (line is 3.2MB). Full output: ${piPath}]`;
+	const details = { truncation: { truncated: true, totalBytes: 3300000, totalLines: 7 }, fullOutputPath: piPath };
+	const out = capBashResult(bash(text, details), cfg, deps)!;
+	assert.equal(out.probe.fullOutputPath, piPath);
+	assert.ok(!textOf(out).includes("[Showing last"));
 });

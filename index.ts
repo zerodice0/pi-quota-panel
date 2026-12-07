@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { KeyId, OverlayHandle, OverlayOptions, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { capBashResult, readCapConfig } from "./bashcap.ts";
 import { openStore, sessionsDir, type Store, type WindowKey } from "./db.ts";
 import { analyze, isPriced, kTokens, percent, type Report, riseOf } from "./diagnose.ts";
 import { type Level, recentSpan, type Trend, trendOf } from "./trend.ts";
@@ -1486,6 +1487,23 @@ export default function (pi: ExtensionAPI) {
 			} else toggle(ctx);
 		},
 	});
+
+	// bash 결과 상한(항목 2): 끝부분만 남기고 전체는 임시 파일에 둔다. 컬렉터와 달리 프로세스마다 자기 컨텍스트를
+	// 줄이는 일이라 서브에이전트 자식(RPC/print)에서도 켠다. PI_CTX_BASH_CAP=0이면 끈다(확장을 읽을 때 한 번 읽음).
+	const capConfig = readCapConfig();
+	if (capConfig.enabled) {
+		pi.on("tool_result", (event) => {
+			if (event.toolName !== "bash") return;
+			try {
+				const out = capBashResult(event, capConfig);
+				if (!out) return;
+				pi.appendEntry("ctx-probe", out.probe);
+				return out.patch;
+			} catch {
+				return;
+			}
+		});
+	}
 
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.mode !== "tui") return;

@@ -1,6 +1,6 @@
 {
   "name": "pi-quota-panel",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Top-right pi overlay showing Claude and OpenAI Codex 5h/7d usage limits and time to reset.",
   "type": "module",
   "license": "MIT",
@@ -22,6 +22,7 @@
   },
   "files": [
     "*.ts",
+    "scripts/ctx_probe_report.py",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

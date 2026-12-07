@@ -1,0 +1,2 @@
+{"type": "session", "version": 3, "id": "child", "timestamp": "2026-12-01T00:00:00Z", "cwd": "/work/app"}
+{"type": "custom", "customType": "ctx-probe", "timestamp": "2026-12-01T00:00:05Z", "data": {"item": "bash-cap", "toolCallId": "zz", "originalBytes": 999999, "originalLines": 1, "keptBytes": 1, "keptLines": 1, "fullOutputPath": "/tmp/none", "v": 1}, "id": "e002"}

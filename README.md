@@ -141,3 +141,51 @@ npm run check   # type-check against the installed pi's packages
 ## License
 
 MIT
+
+## Context cost: bash output cap and probe report
+
+pi bills a token written to the prompt cache about 40 times a cacheRead token, and a `bash` result stays in the context
+until the next compaction. A `bash` result over 16 KB or 400 lines is therefore cut to its end (like pi's own bash
+truncation); the top of the kept text says how much was omitted and where the full output is.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PI_CTX_BASH_CAP` | on | `0` turns the cap off (read when the extension loads) |
+| `PI_CTX_BASH_CAP_BYTES` | `16384` | bytes kept at most |
+| `PI_CTX_BASH_CAP_LINES` | `400` | lines kept at most |
+
+Calls another tool made (`parentToolCallId` set, e.g. from a codemode script) are left alone: their results never enter the
+model context and scripts read their `structuredContent`. For the calls that are capped, the original `structuredContent`
+is passed back, because pi drops it when only `content` is replaced. Error results are capped too; the end, with the exit status line, is what stays. Each cap appends a session entry
+`ctx-probe` `{v:1, item:"bash-cap", toolCallId, originalBytes, originalLines, keptBytes, keptLines, fullOutputPath}`
+(`keptBytes` counts the header; it never enters model context).
+
+`scripts/ctx_probe_report.py` prices all `ctx-probe` records (this item and the idle-compaction, team-goal,
+lesson-search and handoff-summary items of other extensions) from the sessions' own `usage`:
+
+```sh
+python3 scripts/ctx_probe_report.py --since 2026-12-08 --table
+ssh HOST 'python3 - --since 2026-12-08' < scripts/ctx_probe_report.py
+```
+
+Prices are per session and model (`cost.X / usage.X`). The removed content is assumed to stay in the context until the
+next compaction, so its cost is `tokens x (cacheWrite + cacheRead x requests left)`:
+
+- `idle-compact`: compares the next request's cacheWrite cost with what it would have cost without the compaction, minus the
+  summary cost. The prompt cache lives one hour after its last use, so the gap from the last activity before the compaction
+  to the next request decides: over one hour the baseline is a full rewrite (`tokensBefore x cacheWrite`); within it the
+  baseline is a cache read (`tokensBefore x cacheRead`), which usually makes the compaction a loss (`withinCacheLifetime`
+  counts those; an unknown gap is counted as within, and in `gapUnknown`). Without a later request only the summary cost
+  counts. Idle gaps over one hour that still rewrote the cache are listed as misses.
+- `bash-cap`: `(originalBytes - keptBytes) / bytesPerToken` resident as above, minus later `read`/`bash` calls on `fullOutputPath`
+  (result sizes are bytes, so they use `bytesPerToken` too, as do the goal-file reads and the lesson follow-ups below).
+  `--bytes-per-token auto` (default) uses the median over the sessions' turns that added one large bash result.
+- `team-goal`: `(fullChars - injectedChars) / charsPerToken x requests until the goal changes x cacheRead`, minus reads of `goalFile`.
+- `lesson-search`: `(oldDefaultChars - returnedChars) / charsPerToken` resident as above; larger-limit follow-ups in the same turn are counted and priced.
+- `handoff-summary`: `summaryChars` distribution and the cost of carrying it (cost side only).
+- `project-context`: with `--project-marker <substring of the working directory>` and `--project-cutover <ISO>`, the drop in the
+  system prompt's `sections.project_context` length between sessions started before and after the cutover, times requests, times cacheRead.
+- A model with no cacheWrite price (it bills the first send as plain input) is priced at its input price for the write side.
+- `totals`: cost per 1,000 turns by category, to compare with a baseline period.
+
+Tests: `node --test *.test.ts` and `python3 -m unittest discover -s tests`.

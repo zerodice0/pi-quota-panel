@@ -9,6 +9,8 @@ pi extension that draws a non-capturing overlay with Claude / Codex 5h·7d usage
 - `diagnose.ts`: pure analysis of a time range (`analyze`): cost split, sessions, concurrency and the cause patterns with their actions. Thresholds are constants at the top; tune them against real session data, not intuition (agentic work normally reaches 4–5 turns per minute).
 - `effect.ts`: pure before/after comparison for `/quota mark` / `/quota check` / the `quota_effect` tool (`measure`, `judge`) and the spike thresholds (`SURGE`) shared with the panel.
 - `updates.ts` (+ `updates.test.ts`): verbatim copy of pi-team's reload notice. Do not edit it here; report problems to pi-team (HAM `local/white-rabbit`), which fixes and redistributes it.
+- `bashcap.ts` (+ `bashcap.test.ts`): pure cap of `bash` tool results (`capBashResult`), wired in `index.ts` as a `tool_result` handler that also appends the `bash-cap` `ctx-probe` record. Applies in every mode, children included; `PI_CTX_BASH_CAP=0` is read when the extension loads. The handler must never throw into pi and must leave a result untouched when the full output cannot be kept.
+- `scripts/ctx_probe_report.py` (+ `tests/test_ctx_probe_report.py`, fixture in `tests/fixtures/ctx-probe`): stdlib-only Python that prices every item's `ctx-probe` records from the sessions' own usage. Run the tests with `python3 -m unittest discover -s tests`. The formulas live in its docstring and in `README.md`.
 - `db.ts`: SQLite store `~/.pi/agent/quota-panel.db` (`quota_samples`, `turns`, `file_offsets`, `lease`, `meta`) and incremental ingest of pi session JSONL.
 
 ## Rules

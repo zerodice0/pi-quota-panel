@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0
+
+- bash output cap (`bashcap.ts`): a `bash` tool result over 16 KB or 400 lines keeps only its end. The omitted size and the path of the full output are stated at the top of the kept text; pi's own temp file is reused when pi already truncated, otherwise the full text goes to `pi-bash-cap-*.log` in the temp directory. Error results are capped the same way, so the exit status line and the last error stay. Each cap appends a `ctx-probe` record (`item: "bash-cap"`) to the session. `PI_CTX_BASH_CAP=0` turns it off; `PI_CTX_BASH_CAP_BYTES` and `PI_CTX_BASH_CAP_LINES` change the limits. Calls made by another tool (`parentToolCallId`, e.g. codemode) are not capped, and `structuredContent` of a capped call is passed back so pi does not drop it. It runs in subagent children too, because it only shrinks the context of the process it runs in.
+- `scripts/ctx_probe_report.py` (Python 3, stdlib only; runs as `ssh HOST 'python3 -' < scripts/ctx_probe_report.py`) turns the `ctx-probe` records of the other context-cost items (idle compaction, team goal, lesson search, handoff summary) and the session usage into per-item counts, estimated saved tokens and dollars, plus the cost per 1,000 turns by category. `--since`, `--project-marker` with `--project-cutover` (compares the system prompt's `project_context` length before and after a change), `--table`. An idle compaction counts the avoided rewrite only when the next request came more than an hour after the last activity; a return within the cache lifetime is a loss.
+
 ## 0.8.0
 
 - The burn rate is the larger of the average since the window started and the rate over the last seventh of the window (24 hours for 7d), instead of the first-to-last slope over the last 6 hours (30 minutes for 5h). Integer steps over a busy hour or two no longer project as running out days early: replaying a week of four machines' history, the share of time shown red fell from 25% to 0–13%, and the error of the usage expected at the reset in finished windows from 12–35 points to about 4.

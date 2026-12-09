@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- A reset time of `곧 리셋` (shown for up to three minutes after a window resets) is no longer cut off at the panel border.
+- At exactly 100 columns the usage line shows the full form; the width check used the line width without the right margin and switched only from 101 columns.
+- The `quota_effect` tool keeps the indentation of the title line.
+- README describes today's share of the 7-day bar.
+
 ## 0.10.0
 
 - Today's usage in the 7-day window: the part of the bar used before today is drawn in a dimmed shade of the same color and today's part in the full color, with `오늘 +12%p` below the bar in that color. Today starts at local midnight; the baseline is the sample closest to midnight in the same window (the whole usage when the window reset today), and the value is marked `≈` when that sample is more than 15 minutes from midnight. The 5-hour window and the usage line below the editor are unchanged.

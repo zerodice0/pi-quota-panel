@@ -465,10 +465,13 @@ function statusText(rows: Row[], detail: Detail): string {
 	return parts.join(fg(C.dim, detail === "tiny" ? " │ " : "  │  "));
 }
 
-/** 너비에 맞는 가장 자세한 표시를 고름. 좁은 화면(100칸 미만)에서는 긴 경고 대신 색으로만 알림 */
-function statusLine(rows: Row[], width: number): string | undefined {
+/**
+ * 너비에 맞는 가장 자세한 표시를 고름. 좁은 화면(100칸 미만)에서는 긴 경고 대신 색으로만 알림.
+ * screen은 화면 전체 폭. 오른쪽 여백을 뺀 width로 판단하면 정확히 100칸에서 짧은 표시가 됨
+ */
+function statusLine(rows: Row[], width: number, screen = width): string | undefined {
 	if (!rows.length || width <= 0) return undefined;
-	const details: Detail[] = width >= 100 ? ["full", "compact", "tiny"] : ["compact", "tiny"];
+	const details: Detail[] = screen >= 100 ? ["full", "compact", "tiny"] : ["compact", "tiny"];
 	for (const d of details) {
 		const text = statusText(rows, d);
 		if (visibleWidth(text) <= width) return text;
@@ -547,7 +550,8 @@ class QuotaPanel {
 				// 리셋까지 남은 시간은 오른쪽 끝에 맞춤("곧 리셋"처럼 한글이 섞여도 폭으로 계산)
 				const until = left(w.resetAt - Date.now());
 				const reset = fg(C.dim, `↻ ${" ".repeat(Math.max(0, 5 - visibleWidth(until)))}${until}`);
-				return line(`${head}${" ".repeat(Math.max(2, inner - visibleWidth(head) - visibleWidth(reset)))}${reset}`);
+				// 보통은 2칸 이상 띄워지고, "곧 리셋"처럼 긴 값일 때만 1칸으로 줄어 테두리 안에 들어감
+				return line(`${head}${" ".repeat(Math.max(1, inner - visibleWidth(head) - visibleWidth(reset)))}${reset}`);
 			};
 			// 값이 없는 구간(예: 5h 구간이 아직 시작되지 않음)은 숨김
 			const wins: [string, NonNullable<Win>][] = [];
@@ -1064,7 +1068,7 @@ export default function (pi: ExtensionAPI) {
 					renderUsageLine = () => t.requestRender();
 					return {
 						render(width: number) {
-							const text = statusLine(panel.rows, width - 1);
+							const text = statusLine(panel.rows, width - 1, width);
 							if (!text) return [];
 							// 오른쪽 정렬(하단 상태줄과 같은 자리)
 							return [" ".repeat(Math.max(0, width - visibleWidth(text) - 1)) + text];
@@ -1386,7 +1390,8 @@ export default function (pi: ExtensionAPI) {
 				const m = startMark(ctx, provider ?? likelyProvider(), ms, p.memo?.slice(0, 80));
 				return text(m ? markMessage(m) : "Could not write the usage history database.");
 			}
-			return text(effectReport(provider).lines.map(stripAnsi).join("\n").trim());
+			// 화면용 맨 앞 빈 줄만 지움(제목 줄의 들여쓰기는 남겨 다른 줄과 맞춤)
+			return text(effectReport(provider).lines.map(stripAnsi).join("\n").replace(/^\n+/, "").trimEnd());
 		},
 	});
 

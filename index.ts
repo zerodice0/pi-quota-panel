@@ -14,7 +14,7 @@ import { Type } from "typebox";
 import { capBashResult, readCapConfig } from "./bashcap.ts";
 import { openStore, sessionsDir, type Store, type WindowKey } from "./db.ts";
 import { analyze, isPriced, kTokens, percent, type Report, riseOf } from "./diagnose.ts";
-import { type Level, recentSpan, type Trend, trendOf } from "./trend.ts";
+import { type Level, recentSpan, TODAY_LOOKBACK, type Today, todayOf, type Trend, trendOf, WINDOW_MS } from "./trend.ts";
 import { watchUpdates } from "./updates.ts";
 import {
 	judge,
@@ -51,7 +51,9 @@ const BG = `\x1b[48;2;${rgb(C.panel)}m`;
 const BG_OFF = "\x1b[49m";
 
 const WIDTH = 42;
-const BAR = 12;
+/** 테두리 안쪽 좌우 여백 */
+const PAD = 2;
+const BAR = 16;
 const REFRESH_MS = 3 * 60_000;
 // pi-tui는 offset을 더한 뒤 margin 안으로 위치를 제한하므로 margin은 최소로 두고 위치는 offset으로 표현
 const MARGIN_TOP = 1;
@@ -68,7 +70,8 @@ const PROVIDERS: { id: ProviderId; name: string; aliases: string[] }[] = [
 	{ id: "openai-codex", name: "Codex", aliases: ["codex", "openai-codex", "openai"] },
 ];
 
-type Win = { pct: number; resetAt: number; trend?: Trend } | null;
+/** today는 7d 구간에서만 채움(5h 구간은 하루에도 여러 번 리셋되어 '오늘'을 나누는 의미가 없음) */
+type Win = { pct: number; resetAt: number; trend?: Trend; today?: Today } | null;
 type Status = { fetchedAt: number; rows: Row[] };
 /**
  * cause는 지금 급증이 이어지는 동안만 채움(패널의 '원인:' 줄). 급증이 멈추면 resolved로 내려가 흐린 색으로 표시됨.
@@ -200,14 +203,33 @@ async function fetchCodex(ctx: ExtensionContext): Promise<Row | null> {
 }
 
 // ── 렌더링 ──────────────────────────────────────────────────
-const padName = (n: string) => n + " ".repeat(Math.max(1, 7 - visibleWidth(n)));
 const levelColor = (pct: number) => (pct >= 90 ? C.crit : pct >= 70 ? C.warn : C.ok);
 
-function bar(pct: number): string {
+/** 두 색을 섞음. t가 1이면 a, 0이면 b */
+const mix = (a: string, b: string, t: number) => {
+	const [x, y] = [a, b].map((h) => Number.parseInt(h.slice(1), 16));
+	const ch = (shift: number) => Math.round(((x >> shift) & 255) * t + ((y >> shift) & 255) * (1 - t));
+	return `#${((ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).padStart(6, "0")}`;
+};
+/** 오늘 이전에 쓴 부분의 색: 같은 단계 색을 패널 배경 쪽으로 흐리게 */
+const pastColor = (pct: number) => mix(levelColor(pct), C.panel, 0.45);
+
+/** today를 주면 그 몫은 밝게, 앞쪽(오늘 이전)은 흐리게 칠함 */
+function bar(pct: number, today?: number): string {
 	const cells = (Math.max(0, Math.min(100, pct)) / 100) * BAR;
 	// 0%가 아니면 최소 1칸은 채워서 '사용 중'임을 알 수 있게 함
 	const full = pct > 0 ? Math.max(1, Math.round(cells)) : 0;
-	return fg(levelColor(pct), "█".repeat(full)) + fg(C.trackBlock, "░".repeat(BAR - full));
+	// 오늘 쓴 양이 있으면 최소 1칸은 밝게
+	const fresh = today === undefined ? full : today > 0 ? Math.min(full, Math.max(1, Math.round((today / 100) * BAR))) : 0;
+	return (
+		fg(pastColor(pct), "━".repeat(full - fresh)) + fg(levelColor(pct), "━".repeat(fresh)) + fg(C.trackBlock, "─".repeat(BAR - full))
+	);
+}
+
+/** 예: "오늘 +12%p", 0시 무렵 표본이 없으면 "오늘 ≈+12%p" */
+function todayText(t: Today): string {
+	const v = t.pct >= 10 ? Math.round(t.pct) : Math.round(t.pct * 10) / 10;
+	return `오늘 ${t.approx ? "≈" : ""}+${v}%p`;
 }
 
 function left(ms: number): string {
@@ -282,47 +304,75 @@ const hm = (ts: number, ref = ts) => {
 	return d.toDateString() === new Date(ref).toDateString() ? time : `${d.getDate()}일 ${time}`;
 };
 
-/** 왼쪽 제목 열(한글 폭을 고려해 너비 11칸에 맞춤) */
-const col = (label: string) => fg(C.label, label + " ".repeat(Math.max(1, 11 - visibleWidth(label))));
+/** 원인 분석·조치 효과 화면의 왼쪽 여백 */
+const INDENT = "  ";
+/** 왼쪽 제목 열(한글 폭을 고려해 너비 12칸에 맞춤). 여백까지 포함 */
+const col = (label: string) => INDENT + fg(C.label, label + " ".repeat(Math.max(1, 12 - visibleWidth(label))));
+/** 제목 열 아래로 이어지는 줄 */
+const cont = () => col("");
+/** 폭 기준 오른쪽·왼쪽 맞춤(한글이 섞여도 칸이 맞게) */
+const padEnd = (s: string, n: number) => s + " ".repeat(Math.max(0, n - visibleWidth(s)));
+const padStart = (s: string, n: number) => " ".repeat(Math.max(0, n - visibleWidth(s))) + s;
+/** 화면 제목: 굵은 제목 뒤에 흐린 부제 */
+const heading = (title: string, sub: string) => `${INDENT}${bold(fg(C.title, title))}   ${fg(C.label, sub)}`;
+const dot = fg(C.dim, " · ");
 
 function whyLines(r: Report | undefined, rangeLabel: string): string[] {
-	if (!r) return [fg(C.crit, "이력 DB를 읽을 수 없습니다")];
-	const out = [`${bold(fg(C.title, "사용량 원인 분석"))} · ${r.name} · ${rangeLabel} (${hm(r.from, r.to)}–${hm(r.to)})`];
-	const delta = r.delta === undefined ? `${r.window} 표본 없음` : `${r.window} +${Math.round(r.delta)}%p`;
+	if (!r) return ["", `${INDENT}${fg(C.crit, "이력 DB를 읽을 수 없습니다")}`];
+	const out = ["", heading("사용량 원인 분석", `${r.name} · ${rangeLabel} · ${hm(r.from, r.to)}–${hm(r.to)}`), ""];
+	const delta = r.delta === undefined ? fg(C.dim, `${r.window} 표본 없음`) : bold(`${r.window} +${Math.round(r.delta)}%p`);
 	// 가격 정보가 없는 모델은 달러 대신 가중 토큰으로 표시
 	const amount = (v: number) => (r.priced ? `$${v.toFixed(2)}` : `${kTokens(v)} 가중 토큰`);
 	out.push(
-		`${col("사용량")}${delta} · ${r.priced ? "비용 환산 " : ""}${amount(r.cost)} · ${r.turns}턴 · 세션 ${r.activeSessions}개(최대 동시 ${r.peakConcurrency}개)`,
+		`${col("사용량")}${[delta, `${r.priced ? "비용 환산 " : ""}${amount(r.cost)}`, `${r.turns}턴`, `세션 ${r.activeSessions}개(최대 동시 ${r.peakConcurrency}개)`].join(dot)}`,
 	);
 	if (!r.turns && !r.causes.length) {
-		out.push(`${col("")}${fg(C.dim, "이 기간에는 이 기기의 pi 기록이 없습니다")}`);
+		out.push(`${cont()}${fg(C.dim, "이 기간에는 이 기기의 pi 기록이 없습니다")}`);
 		return out;
 	}
+	// 원인은 이름·근거·조치를 줄마다 나눠, 한 줄에 몰려 잘리지 않게 함
+	out.push("");
 	const [main, ...others] = r.causes;
 	if (main) {
-		out.push(`${col("주원인")}${fg(C.warn, main.label)}: ${main.evidence}`);
+		out.push(`${col("주원인")}${bold(fg(C.warn, main.label))}`);
+		out.push(`${cont()}${main.evidence}`);
 		out.push(`${col("조치")}${fg(C.ok, main.action)}`);
 	} else out.push(`${col("주원인")}${fg(C.dim, "뚜렷한 원인 없음")}`);
-	others.slice(0, 3).forEach((c, i) => {
-		out.push(`${col(i === 0 ? "다른 요인" : "")}${fg(C.warn, c.label)}: ${c.evidence} → ${c.action}`);
+	const rest = others.slice(0, 3);
+	if (rest.length) out.push("");
+	rest.forEach((c, i) => {
+		out.push(`${i === 0 ? col("다른 요인") : cont()}${fg(C.warn, c.label)}${dot}${c.evidence}`);
+		out.push(`${cont()}${fg(C.dim, "→ ")}${fg(C.ok, c.action)}`);
 	});
-	r.sessions.slice(0, 3).forEach((s, i) => {
-		const mine = s.current ? fg(C.ok, "  ← 이 세션") : "";
-		out.push(
-			`${col(i === 0 ? "상위 세션" : "")}${s.label}  ${fg(C.dim, `${amount(s.cost)} · ${s.turns}턴 · 평균 ${kTokens(s.avgCtx)}`)}${mine}`,
-		);
-	});
+	// 상위 세션은 열을 맞춘 표로
+	const top = r.sessions.slice(0, 3);
+	if (top.length) {
+		out.push("");
+		const nameW = Math.min(36, Math.max(...top.map((s) => visibleWidth(s.label))));
+		const costW = Math.max(...top.map((s) => visibleWidth(amount(s.cost))));
+		const turnW = Math.max(...top.map((s) => visibleWidth(`${s.turns}턴`)));
+		top.forEach((s, i) => {
+			const name = padEnd(truncateToWidth(s.label, nameW), nameW);
+			const stats = fg(C.label, `${padStart(amount(s.cost), costW)}   ${padStart(`${s.turns}턴`, turnW)}   평균 ${kTokens(s.avgCtx)}`);
+			const mine = s.current ? fg(C.ok, "   ← 이 세션") : "";
+			out.push(`${i === 0 ? col("상위 세션") : cont()}${name}   ${stats}${mine}`);
+		});
+	}
+	out.push("");
 	const sp = r.split;
 	out.push(
-		`${col("비용 구성")}캐시 읽기 ${percent(sp.cacheRead)} · 캐시 쓰기 ${percent(sp.cacheWrite)} · 출력 ${percent(sp.output)} · 입력 ${percent(sp.input)}`,
+		`${col("비용 구성")}${[`캐시 읽기 ${percent(sp.cacheRead)}`, `캐시 쓰기 ${percent(sp.cacheWrite)}`, `출력 ${percent(sp.output)}`, `입력 ${percent(sp.input)}`].join(dot)}`,
 	);
 	out.push(
-		`${col("컨텍스트")}평균 ${kTokens(r.avgCtx)} · 최대 ${kTokens(r.maxCtx)} · 분당 ${r.turnsPerMin.toFixed(1)}턴 · 턴당 출력 ${r.medianOutput}토큰(중앙값)`,
+		`${col("컨텍스트")}${[`평균 ${kTokens(r.avgCtx)}`, `최대 ${kTokens(r.maxCtx)}`, `분당 ${r.turnsPerMin.toFixed(1)}턴`, `턴당 출력 ${r.medianOutput}토큰(중앙값)`].join(dot)}`,
 	);
-	if (r.models.length) out.push(`${col("모델")}${r.models.slice(0, 3).map(([m, s]) => `${m} ${percent(s)}`).join(" · ")}`);
-	if (r.tools.length) out.push(`${col("도구")}${r.tools.slice(0, 5).map(([t, n]) => `${t} ${n}`).join(" · ")}`);
+	if (r.models.length) out.push(`${col("모델")}${r.models.slice(0, 3).map(([m, s]) => `${m} ${percent(s)}`).join(dot)}`);
+	if (r.tools.length) out.push(`${col("도구")}${r.tools.slice(0, 5).map(([t, n]) => `${t} ${n}`).join(dot)}`);
 	return out;
 }
+
+/** 화면 맨 아래 단축키 안내(본문과 한 줄 띄움) */
+const keyHint = (text: string) => ["", `${INDENT}${fg(C.dim, text)}`];
 
 // ── 조치 효과 화면 ──────────────────────────────────────────
 const MARK_RANGES = [
@@ -338,34 +388,46 @@ const verdictColor = (k: VerdictKind) =>
 type Evaluation = { before: Metrics; after: Metrics; verdict: Verdict };
 
 function effectViewLines(m: Mark, ev: Evaluation | undefined, now: number): string[] {
-	const out = [`${bold(fg(C.title, "조치 효과"))} · ${m.name}${m.memo ? ` · ${m.memo}` : ""}`];
+	const out = ["", heading("조치 효과", `${m.name}${m.memo ? ` · ${m.memo}` : ""}`), ""];
 	if (!ev) {
-		out.push(fg(C.crit, "이력 DB를 읽을 수 없습니다"));
+		out.push(`${INDENT}${fg(C.crit, "이력 DB를 읽을 수 없습니다")}`);
 		return out;
 	}
 	const { before: b, after: a, verdict: v } = ev;
 	const total = Math.round((m.until - m.at) / 60_000);
 	const done = Math.round((Math.min(now, m.until) - m.at) / 60_000);
-	out.push(`${col("판정")}${bold(fg(verdictColor(v.kind), VERDICT_LABEL[v.kind]))}: ${v.summary}`);
+	out.push(`${col("판정")}${bold(fg(verdictColor(v.kind), VERDICT_LABEL[v.kind]))}   ${v.summary}`);
+	out.push("");
 	out.push(
-		`${col("조치 후")}${hm(m.at, now)}–${hm(m.until, now)} 관찰 ${done}/${total}분${now < m.until ? ` (${left(m.until - now)} 남음)` : ""}`,
+		`${col("조치 후")}${hm(m.at, now)}–${hm(m.until, now)}${dot}관찰 ${done}/${total}분${now < m.until ? fg(C.dim, ` (${left(m.until - now)} 남음)`) : ""}`,
 	);
-	out.push(`${col("조치 전")}${hm(b.from, now)}–${hm(b.to, now)} ${fg(C.dim, m.fromIncident ? "최근 급증 구간" : "조치 직전 1시간")}`);
-	if (m.focus) out.push(`${col("문제 세션")}${m.focus.label} ${fg(C.dim, "(조치 전 비용이 가장 큰 세션)")}`);
+	out.push(`${col("조치 전")}${hm(b.from, now)}–${hm(b.to, now)}${dot}${fg(C.label, m.fromIncident ? "최근 급증 구간" : "조치 직전 1시간")}`);
+	if (m.focus) out.push(`${col("문제 세션")}${m.focus.label}${fg(C.dim, "  (조치 전 비용이 가장 큰 세션)")}`);
 	const amount = (x: number) => (a.priced ? `$${x.toFixed(2)}` : kTokens(x));
 	const rate = (x?: number) => (x === undefined ? "–" : `+${x >= 10 ? Math.round(x) : x.toFixed(1)}%p/h`);
-	const row = (label: string, x: string, y: string) => `${col(label)}${x}${" ".repeat(Math.max(1, 14 - visibleWidth(x)))}→ ${y}`;
-	out.push(`${col("")}${fg(C.dim, `조치 전${" ".repeat(10)}→ 조치 후`)}`);
-	out.push(row(`${m.window} 사용률`, rate(b.risePerH), rate(a.risePerH)));
 	const unit = a.priced ? "/h" : " 가중/h";
-	out.push(row("비용", `${amount(b.costPerH)}${unit}`, `${amount(a.costPerH)}${unit}`));
-	if (m.focus) out.push(row("문제 세션", `${amount(b.focusCostPerH)}${unit}`, `${amount(a.focusCostPerH)}${unit} · ${a.focusTurns}턴`));
-	out.push(row("분당 턴", b.turnsPerMin.toFixed(1), a.turnsPerMin.toFixed(1)));
-	out.push(row("컨텍스트", `평균 ${kTokens(b.avgCtx)}`, `평균 ${kTokens(a.avgCtx)}`));
-	out.push(row("최대 동시", `${b.peakConcurrency}개`, `${a.peakConcurrency}개`));
 	const causes = (x: Metrics) => x.causes.map((c) => c.label).join(", ") || "없음";
-	out.push(row("원인", causes(b), causes(a)));
-	v.notes.forEach((n, i) => out.push(`${col(i === 0 ? "참고" : "")}${fg(C.label, n)}`));
+	const rows: [string, string, string][] = [
+		[`${m.window} 사용률`, rate(b.risePerH), rate(a.risePerH)],
+		["비용", `${amount(b.costPerH)}${unit}`, `${amount(a.costPerH)}${unit}`],
+	];
+	if (m.focus) rows.push(["문제 세션", `${amount(b.focusCostPerH)}${unit}`, `${amount(a.focusCostPerH)}${unit} · ${a.focusTurns}턴`]);
+	rows.push(
+		["분당 턴", b.turnsPerMin.toFixed(1), a.turnsPerMin.toFixed(1)],
+		["컨텍스트", `평균 ${kTokens(b.avgCtx)}`, `평균 ${kTokens(a.avgCtx)}`],
+		["최대 동시", `${b.peakConcurrency}개`, `${a.peakConcurrency}개`],
+	);
+	// 조치 전 열의 폭을 값에 맞춰, 머리글과 화살표가 같은 칸에 오게 함
+	const beforeW = Math.min(28, Math.max(visibleWidth("조치 전"), ...rows.map(([, x]) => visibleWidth(x))));
+	out.push("");
+	out.push(`${cont()}${fg(C.dim, `${padEnd("조치 전", beforeW)}    조치 후`)}`);
+	for (const [label, x, y] of rows) out.push(`${col(label)}${fg(C.label, padEnd(x, beforeW))}${fg(C.dim, "  → ")}${y}`);
+	// 원인 목록은 길어서 표에 넣으면 열이 벌어지므로 전후를 두 줄로 나눔
+	out.push("");
+	out.push(`${col("원인")}${fg(C.dim, "조치 전  ")}${fg(C.label, causes(b))}`);
+	out.push(`${cont()}${fg(C.dim, "조치 후  ")}${causes(a)}`);
+	if (v.notes.length) out.push("");
+	v.notes.forEach((n, i) => out.push(`${i === 0 ? col("참고") : cont()}${fg(C.label, n)}`));
 	return out;
 }
 
@@ -374,14 +436,14 @@ const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 
 /**
  * 편집창 아래 사용량 줄의 내용. detail에 따라 길이를 줄임
- * - full: 사용률에 속도, 전망(빨강·주황일 때), 급증 원인까지. 예: "Claude 5h 42% +22%/h 19:01 소진 큰 컨텍스트 반복 · Codex 7d 77%"
+ * - full: 사용률에 속도, 전망(빨강·주황일 때), 급증 원인까지. 예: "Claude 5h 42% · +22%/h 19:01 소진 · 큰 컨텍스트 반복  │  Codex 7d 77%"
  * - compact: 사용률만. 리셋 전에 바닥날 속도이거나 급증 중이면 빨강, 빠듯하면 주황으로 사용률을 칠함
  * - tiny: compact에서 구간 표시(5h/7d)까지 뺌
  */
 type Detail = "full" | "compact" | "tiny";
 function statusText(rows: Row[], detail: Detail): string {
 	const parts = rows.map((r) => {
-		const name = fg(C.name, r.name);
+		const name = bold(fg(C.name, r.name));
 		if (r.error) return `${name} ${fg(r.needsLogin ? C.warn : C.crit, r.needsLogin ? "로그인 필요" : "조회 실패")}`;
 		const [label, w] = r.h5 ? (["5h", r.h5] as const) : (["7d", r.d7] as const);
 		if (!w) return `${name} ${fg(C.dim, "기록 없음")}`;
@@ -389,16 +451,18 @@ function statusText(rows: Row[], detail: Detail): string {
 		const level = r.cause ? "crit" : worstLevel(r);
 		const pct = `${Math.round(w.pct)}%`;
 		const head = detail === "tiny" ? name : `${name} ${fg(C.label, label)}`;
-		if (detail !== "full") return `${head} ${fg(level ? levelTint(level) : levelColor(w.pct), pct)}`;
-		let text = `${head} ${fg(levelColor(w.pct), pct)}`;
+		if (detail !== "full") return `${head} ${bold(fg(level ? levelTint(level) : levelColor(w.pct), pct))}`;
+		// 사용률 뒤의 속도·원인·효과는 흐린 가운뎃점으로 나눠, 한 덩어리로 붙어 읽히지 않게 함
+		const bits = [`${head} ${bold(fg(levelColor(w.pct), pct))}`];
 		const t = trendText(w);
-		if (t) text += ` ${fg(levelTint(t.level), t.short)}`;
-		if (r.cause) text += ` ${fg(C.warn, r.cause)}`;
-		else if (r.resolved) text += ` ${fg(C.dim, `급증 멈춤 ${hm(r.resolved.at)}`)}`;
-		if (r.effect) text += ` ${fg(r.effect.color, r.effect.short)}`;
-		return text;
+		if (t) bits.push(fg(levelTint(t.level), t.short));
+		if (r.cause) bits.push(fg(C.warn, r.cause));
+		else if (r.resolved) bits.push(fg(C.dim, `급증 멈춤 ${hm(r.resolved.at)}`));
+		if (r.effect) bits.push(fg(r.effect.color, r.effect.short));
+		return bits.join(fg(C.dim, " · "));
 	});
-	return parts.join(fg(C.dim, " · "));
+	// 계정 사이는 세로선과 넓은 간격으로 나눔. 가장 좁은 tiny에서만 간격을 줄임
+	return parts.join(fg(C.dim, detail === "tiny" ? " │ " : "  │  "));
 }
 
 /** 너비에 맞는 가장 자세한 표시를 고름. 좁은 화면(100칸 미만)에서는 긴 경고 대신 색으로만 알림 */
@@ -441,11 +505,14 @@ class QuotaPanel {
 	invalidate() {}
 
 	render(_width: number): string[] {
-		const inner = WIDTH - 4;
+		const inner = WIDTH - 2 - PAD * 2;
+		const pad = " ".repeat(PAD);
 		const line = (content: string) => {
 			const t = truncateToWidth(content, inner);
-			return `${BG}${fg(C.border, "│")} ${t}${" ".repeat(Math.max(0, inner - visibleWidth(t)))} ${fg(C.border, "│")}${BG_OFF}`;
+			return `${BG}${fg(C.border, "│")}${pad}${t}${" ".repeat(Math.max(0, inner - visibleWidth(t)))}${pad}${fg(C.border, "│")}${BG_OFF}`;
 		};
+		// 소모 속도 줄은 막대 시작 위치에 맞춤(구간 표시 2칸 + 간격 2칸)
+		const sub = " ".repeat(4);
 
 		const status = this.loading ? fg(C.dim, " 갱신 중… ") : this.updatedAt ? fg(C.dim, ` ${ago(this.updatedAt)} 갱신 `) : "";
 		const title = ` ${bold(fg(this.moving ? C.ok : C.title, "사용 한도"))} `;
@@ -468,37 +535,47 @@ class QuotaPanel {
 
 		this.rows.forEach((r, i) => {
 			if (i > 0) out.push(line(""));
+			// 계정 이름은 따로 한 줄에 두고, 그 아래에 구간별 막대를 둠
+			out.push(line(bold(fg(C.name, r.name))));
 			if (r.error) {
 				if (r.needsLogin) this.loginLines.set(out.length, r);
-				out.push(line(`${bold(fg(C.name, padName(r.name)))}${fg(r.needsLogin ? C.warn : C.crit, r.error)}`));
+				out.push(line(fg(r.needsLogin ? C.warn : C.crit, r.error)));
 				return;
 			}
-			const win = (label: string, w: Win, first: boolean) => {
-				const name = first ? bold(fg(C.name, padName(r.name))) : " ".repeat(7);
-				if (!w) return line(`${name}${fg(C.label, label)}  ${fg(C.dim, "사용 기록 없음")}`);
-				const pct = fg(levelColor(w.pct), `${Math.round(w.pct)}%`.padStart(4));
-				return line(`${name}${fg(C.label, label)}  ${bar(w.pct)} ${pct}  ${fg(C.dim, `↻${left(w.resetAt - Date.now()).padStart(6)}`)}`);
+			const win = (label: string, w: NonNullable<Win>) => {
+				const head = `${fg(C.label, label)}  ${bar(w.pct, w.today?.pct)}  ${bold(fg(levelColor(w.pct), `${Math.round(w.pct)}%`.padStart(4)))}`;
+				// 리셋까지 남은 시간은 오른쪽 끝에 맞춤("곧 리셋"처럼 한글이 섞여도 폭으로 계산)
+				const until = left(w.resetAt - Date.now());
+				const reset = fg(C.dim, `↻ ${" ".repeat(Math.max(0, 5 - visibleWidth(until)))}${until}`);
+				return line(`${head}${" ".repeat(Math.max(2, inner - visibleWidth(head) - visibleWidth(reset)))}${reset}`);
 			};
 			// 값이 없는 구간(예: 5h 구간이 아직 시작되지 않음)은 숨김
-			const wins = ([["5h", r.h5], ["7d", r.d7]] as const).filter(([, w]) => w);
-			if (!wins.length) out.push(win("  ", null, true));
-			wins.forEach(([label, w], j) => {
-				out.push(win(label, w, j === 0));
+			const wins: [string, NonNullable<Win>][] = [];
+			if (r.h5) wins.push(["5h", r.h5]);
+			if (r.d7) wins.push(["7d", r.d7]);
+			if (!wins.length) out.push(line(fg(C.dim, "사용 기록 없음")));
+			let spaced = false;
+			for (const [label, w] of wins) {
+				// 오늘 사용량·소모 속도 줄이 붙은 구간 뒤에는 한 줄 띄워, 그 줄이 다음 구간에 딸린 것처럼 보이지 않게 함
+				if (spaced) out.push(line(""));
+				out.push(win(label, w));
+				// 오늘 쓴 양은 막대의 밝은 부분과 같은 색으로 적어, 막대에서 어느 몫인지 알 수 있게 함
+				if (w.today) out.push(line(`${sub}${fg(levelColor(w.pct), todayText(w.today))}`));
 				// 소모 속도가 있을 때만 한 줄 더 표시. 리셋 전에 다 쓸 속도면 빨간색
-				const t = w && trendText(w);
-				if (t) out.push(line(`${" ".repeat(7)}${fg(levelTint(t.level), t.text)}`));
-			});
-			if (r.cause) {
-				this.whyLines.set(out.length, r);
-				out.push(line(`${" ".repeat(7)}${fg(C.warn, `원인: ${r.cause}`)}`));
-			} else if (r.resolved) {
-				// 급증이 멈춘 뒤에도 무엇이 있었는지는 남기되, 지금 상태와 헷갈리지 않게 흐린 색으로
-				this.whyLines.set(out.length, r);
-				out.push(line(`${" ".repeat(7)}${fg(C.dim, `급증 멈춤 ${hm(r.resolved.at)} · ${r.resolved.label}`)}`));
+				const t = trendText(w);
+				if (t) out.push(line(`${sub}${fg(levelTint(t.level), t.text)}`));
+				spaced = !!t || !!w.today;
 			}
-			if (r.effect) {
-				this.effectLines.set(out.length, r);
-				out.push(line(`${" ".repeat(7)}${fg(r.effect.color, r.effect.text)}`));
+			// 급증 원인과 조치 효과는 막대와 한 줄 띄워 따로 묶음
+			const notes: [string, Map<number, Row>][] = [];
+			if (r.cause) notes.push([fg(C.warn, `원인 · ${r.cause}`), this.whyLines]);
+			// 급증이 멈춘 뒤에도 무엇이 있었는지는 남기되, 지금 상태와 헷갈리지 않게 흐린 색으로
+			else if (r.resolved) notes.push([fg(C.dim, `급증 멈춤 ${hm(r.resolved.at)} · ${r.resolved.label}`), this.whyLines]);
+			if (r.effect) notes.push([fg(r.effect.color, r.effect.text), this.effectLines]);
+			if (notes.length) out.push(line(""));
+			for (const [text, map] of notes) {
+				map.set(out.length, r);
+				out.push(line(text));
 			}
 		});
 
@@ -838,6 +915,13 @@ export default function (pi: ExtensionAPI) {
 				if (!w) continue;
 				const samples = withStore((s) => s.samples(r.id, key, now - recentSpan(key), r.account ?? null)) ?? [];
 				row[prop] = { pct: w.pct, resetAt: w.resetAt, trend: trendOf(samples, w, key, now) };
+				if (key === "7d") {
+					// 0시 직전 표본까지 읽어 오늘 쓴 양을 구함. 이 창이 시작되기 전 표본은 읽지 않음
+					const dayStart = new Date(now).setHours(0, 0, 0, 0);
+					const since = Math.max(w.resetAt - WINDOW_MS["7d"], dayStart - TODAY_LOOKBACK);
+					const day = withStore((s) => s.samples(r.id, key, since, r.account ?? null)) ?? [];
+					row[prop].today = todayOf(day, w, dayStart, now);
+				}
 			}
 			diagnose(row, now);
 			if (!row.error) row.effect = effectOf(row.id, now);
@@ -1165,7 +1249,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await ctx.ui.custom<void>((t, _theme, _kb, done) => ({
 				render: (width: number) =>
-					[...whyLines(report, WHY_RANGES[range].label), fg(C.dim, "tab 계정 전환 · ←→ 기간 변경 · esc 닫기")].map((l) =>
+					[...whyLines(report, WHY_RANGES[range].label), ...keyHint("tab 계정 전환 · ←→ 기간 변경 · esc 닫기")].map((l) =>
 						truncateToWidth(l, width),
 					),
 				invalidate() {},
@@ -1245,7 +1329,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await ctx.ui.custom<void>((t, _theme, _kb, done) => ({
 				render: (width: number) =>
-					[...report.lines, fg(C.dim, `${ids.length > 1 ? "tab 계정 전환 · " : ""}r 다시 계산 · esc 닫기`)].map((l) =>
+					[...report.lines, ...keyHint(`${ids.length > 1 ? "tab 계정 전환 · " : ""}r 다시 계산 · esc 닫기`)].map((l) =>
 						truncateToWidth(l, width),
 					),
 				invalidate() {},
@@ -1302,7 +1386,7 @@ export default function (pi: ExtensionAPI) {
 				const m = startMark(ctx, provider ?? likelyProvider(), ms, p.memo?.slice(0, 80));
 				return text(m ? markMessage(m) : "Could not write the usage history database.");
 			}
-			return text(effectReport(provider).lines.map(stripAnsi).join("\n"));
+			return text(effectReport(provider).lines.map(stripAnsi).join("\n").trim());
 		},
 	});
 

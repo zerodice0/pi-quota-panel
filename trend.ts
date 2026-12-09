@@ -53,3 +53,28 @@ export function trendOf(samples: Sample[], win: { pct: number; resetAt: number }
 		level: projected >= CRIT ? "crit" : projected >= WARN ? "warn" : "ok",
 	};
 }
+
+/** 오늘(로컬 0시부터) 오른 사용률. approx면 0시 무렵 표본이 없어 가장 가까운 표본으로 어림한 값 */
+export type Today = { pct: number; approx: boolean };
+/** 0시와 기준 표본 사이가 이보다 멀면 어림값으로 표시(조회 주기 3분에 여유를 둠) */
+export const TODAY_EXACT_GAP = 15 * 60_000;
+/** 0시 이전 표본은 이 범위 안에서만 찾음 */
+export const TODAY_LOOKBACK = 24 * H;
+
+/**
+ * 7d 창에서 오늘 쓴 양. 기준은 0시에 가장 가까운 표본(0시 직전의 마지막 표본과 0시 이후 첫 표본 가운데)이고,
+ * 오늘 창이 리셋됐으면 지금 사용률 전체가 오늘 쓴 양임. 이 창의 표본이 하나도 없으면 undefined
+ */
+export function todayOf(samples: Sample[], win: { pct: number; resetAt: number }, dayStart: number, now: number): Today | undefined {
+	if (!Number.isFinite(win.resetAt)) return undefined;
+	const start = win.resetAt - WINDOW_MS["7d"];
+	if (start >= dayStart) return { pct: Math.max(0, win.pct), approx: false };
+	// 이 창에 속한 표본만 씀(이전 창의 표본은 리셋 전 값이라 기준이 될 수 없음)
+	const inWindow = samples.filter((s) => s.at >= start && s.at >= dayStart - TODAY_LOOKBACK && s.at <= now);
+	const before = inWindow.filter((s) => s.at < dayStart).at(-1);
+	const after = inWindow.find((s) => s.at >= dayStart);
+	const base =
+		before && after ? (dayStart - before.at <= after.at - dayStart ? before : after) : (before ?? after);
+	if (!base) return undefined;
+	return { pct: Math.max(0, win.pct - base.pct), approx: Math.abs(base.at - dayStart) > TODAY_EXACT_GAP };
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0
+
+- Today's usage in the 7-day window: the part of the bar used before today is drawn in a dimmed shade of the same color and today's part in the full color, with `오늘 +12%p` below the bar in that color. Today starts at local midnight; the baseline is the sample closest to midnight in the same window (the whole usage when the window reset today), and the value is marked `≈` when that sample is more than 15 minutes from midnight. The 5-hour window and the usage line below the editor are unchanged.
+- Roomier panel layout: each account's name sits on its own line above its windows, the content has two columns of padding inside the border, the bars are thin lines (`━` over a `─` track, 16 cells), the percentage is bold and the reset time is right-aligned. A window whose burn-rate line is shown is followed by a blank line, and the spike cause, `급증 멈춤` and effect lines are set apart from the bars by a blank line.
+- The usage line below the editor separates accounts with a dim `│` and wider spacing (` │ ` in the narrowest form), separates the burn rate, cause and effect after the usage with a dim `·`, and shows the account names and percentages in bold.
+- `/quota why` and `/quota check` get a two-column left margin, a 12-column label column and blank lines between groups. In `/quota why` each cause's label, evidence and action sit on separate lines and the top sessions are a table with aligned columns. In `/quota check` the before column is as wide as its values, so the header and the arrows line up, and the causes before and after are on two lines below the table. The `quota_effect` tool returns the same text without the leading blank line.
+
 ## 0.9.0
 
 - bash output cap (`bashcap.ts`): a `bash` tool result over 16 KB or 400 lines keeps only its end. The omitted size and the path of the full output are stated at the top of the kept text; pi's own temp file is reused when pi already truncated, otherwise the full text goes to `pi-bash-cap-*.log` in the temp directory. Error results are capped the same way, so the exit status line and the last error stay. Each cap appends a `ctx-probe` record (`item: "bash-cap"`) to the session. `PI_CTX_BASH_CAP=0` turns it off; `PI_CTX_BASH_CAP_BYTES` and `PI_CTX_BASH_CAP_LINES` change the limits. Calls made by another tool (`parentToolCallId`, e.g. codemode) are not capped, and `structuredContent` of a capped call is passed back so pi does not drop it. It runs in subagent children too, because it only shrinks the context of the process it runs in.

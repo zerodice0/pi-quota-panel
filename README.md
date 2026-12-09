@@ -5,11 +5,19 @@ A [pi](https://github.com/earendil-works/pi) extension that shows a small overla
 ```
 ╭─ 사용 한도 ──────────────── 방금 갱신 ─╮
 │                                        │
-│ Claude 5h  █████░░░░░░░  38%  ↻ 3h59m  │
-│        +18%/h · 19:34 소진             │
-│        7d  █████░░░░░░░  45%  ↻ 1d23h  │
-│        +15%/일 · 리셋까지 여유         │
-│        원인: 큰 컨텍스트 반복          │
+│  Claude                                │
+│  5h  ━━━━━━──────────   38%   ↻ 3h59m  │
+│      +18%/h · 19:34 소진               │
+│                                        │
+│  7d  ━━━━━━━─────────   45%   ↻ 1d23h  │
+│      오늘 +6%p                         │
+│      +15%/일 · 리셋 때 ≈74%            │
+│                                        │
+│  원인 · 큰 컨텍스트 반복               │
+│                                        │
+│  Codex                                 │
+│  5h  ━━──────────────   12%   ↻ 2h29m  │
+│  7d  ━━━━━───────────   31%   ↻ 5d23h  │
 │                                        │
 ╰────────────────────────────────────────╯
 ```
@@ -35,10 +43,10 @@ Accounts are read from pi's own login (`/login`). Providers you are not logged i
 The panel starts hidden. Collection, the usage line under the editor and spike warnings run in every interactive (TUI) pi session whether or not the panel is shown:
 
 ```
-Claude 5h 42% +22%/h 19:01 소진 큰 컨텍스트 반복 · Codex 7d 77%
+Claude 5h 42% · +22%/h 19:01 소진 · 큰 컨텍스트 반복  │  Codex 7d 77%
 ```
 
-The usage line shows each account's 5-hour usage (7-day when there is no 5-hour window), the burn rate while it is rising, the outlook when it is tight (`리셋 때 ≈98%` in orange) or would run out before the reset (`4일 3시간 뒤 소진` in red), and the cause of a spike. Below 100 columns (phones, split panes) it only shows the usage, colored red when a window would run out before it resets or usage is spiking and orange when it is tight (`Claude 7d 19% · Codex 7d 78%`). Click it to open or close the panel (fullscreen mode; otherwise use the shortcut).
+The usage line shows each account's 5-hour usage (7-day when there is no 5-hour window), the burn rate while it is rising, the outlook when it is tight (`리셋 때 ≈98%` in orange) or would run out before the reset (`4일 3시간 뒤 소진` in red), and the cause of a spike. Below 100 columns (phones, split panes) it only shows the usage, colored red when a window would run out before it resets or usage is spiking and orange when it is tight (`Claude 7d 19%  │  Codex 7d 78%`). Click it to open or close the panel (fullscreen mode; otherwise use the shortcut).
 
 | Action | How |
 |---|---|

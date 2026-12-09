@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.0
+
+- Antigravity (agy) usage from pi-acp-bridge: when the bridge answers `pi-acp-bridge:hello:v1` with the agy agent, the panel shows an `Antigravity` section with the age of the bridge's last usage query and, for each model group, a bar with the reset time, today's usage and the burn rate (weekly groups). The section stays hidden until the bridge reports usage (`quota` on the `agy` entry of the hello reply), and `/quota refresh` also asks the bridge's running broker for a new query (`pi-acp-bridge:quota:refresh:v1`). `/quota agy off` hides it and `/quota agy on` shows it again; the choice is kept in `~/.pi/agent/quota-panel.json`. The panel never runs `agy usage` itself.
+- Today's usage is left out when the only sample far from midnight is the current value, instead of showing `오늘 ≈+0%p` without anything to compare.
+
 ## 0.10.1
 
 - A reset time of `곧 리셋` (shown for up to three minutes after a window resets) is no longer cut off at the panel border.

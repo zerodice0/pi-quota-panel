@@ -63,7 +63,8 @@ export const TODAY_LOOKBACK = 24 * H;
 
 /**
  * 7d 창에서 오늘 쓴 양. 기준은 0시에 가장 가까운 표본(0시 직전의 마지막 표본과 0시 이후 첫 표본 가운데)이고,
- * 오늘 창이 리셋됐으면 지금 사용률 전체가 오늘 쓴 양임. 이 창의 표본이 하나도 없으면 undefined
+ * 오늘 창이 리셋됐으면 지금 사용률 전체가 오늘 쓴 양임. 이 창의 표본이 하나도 없거나, 0시에서 먼 기준 표본이
+ * 현재 값과 같은 마지막 표본이면(조회가 한 번뿐이라 비교할 구간이 없음) undefined
  */
 export function todayOf(samples: Sample[], win: { pct: number; resetAt: number }, dayStart: number, now: number): Today | undefined {
 	if (!Number.isFinite(win.resetAt)) return undefined;
@@ -76,5 +77,8 @@ export function todayOf(samples: Sample[], win: { pct: number; resetAt: number }
 	const base =
 		before && after ? (dayStart - before.at <= after.at - dayStart ? before : after) : (before ?? after);
 	if (!base) return undefined;
-	return { pct: Math.max(0, win.pct - base.pct), approx: Math.abs(base.at - dayStart) > TODAY_EXACT_GAP };
+	const approx = Math.abs(base.at - dayStart) > TODAY_EXACT_GAP;
+	// 0시에서 먼 표본이 현재 값과 같은 마지막 표본이면 비교할 구간이 없어 오늘 쓴 양을 알 수 없음("≈+0%p"로 보이지 않게 함)
+	if (approx && base === inWindow.at(-1) && base.pct === win.pct) return undefined;
+	return { pct: Math.max(0, win.pct - base.pct), approx };
 }

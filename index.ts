@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { KeyId, OverlayHandle, OverlayOptions, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { type AgyStatus, HELLO_EVENT, isWeekly, parseHello, REFRESH_EVENT, sampleProvider } from "./agy.ts";
 import { capBashResult, readCapConfig } from "./bashcap.ts";
 import { openStore, sessionsDir, type Store, type WindowKey } from "./db.ts";
 import { analyze, isPriced, kTokens, percent, type Report, riseOf } from "./diagnose.ts";
@@ -480,6 +481,39 @@ function statusLine(rows: Row[], width: number, screen = width): string | undefi
 }
 
 type Position = { offsetX: number; offsetY: number };
+type AgyView = { fetchedAt?: number; error?: string; groups: { label: string; window: string; w: NonNullable<Win> }[] };
+
+/** 조회 시각을 "방금", "12분 전", "3시간 전", "2일 전"으로 */
+function agoLong(ts: number): string {
+	const m = Math.floor((Date.now() - ts) / 60_000);
+	if (m < 1) return "방금";
+	if (m < 60) return `${m}분 전`;
+	if (m < 1440) return `${Math.floor(m / 60)}시간 전`;
+	return `${Math.floor(m / 1440)}일 전`;
+}
+
+/** 창 길이를 막대 앞 표시로(예: 7d, 5h) */
+const windowLabel = (ms: number) => (ms >= 86_400_000 ? `${Math.round(ms / 86_400_000)}d` : `${Math.round(ms / 3600_000)}h`);
+
+/** quota-panel.json의 다른 설정을 지우지 않고 일부만 바꿈(위치와 agy 표시 여부가 같은 파일에 있음) */
+function writeSettings(patch: Record<string, unknown>) {
+	let cur: Record<string, unknown> = {};
+	try {
+		cur = JSON.parse(readFileSync(positionFile, "utf8")) ?? {};
+	} catch {}
+	try {
+		writeFileSync(positionFile, `${JSON.stringify({ ...cur, ...patch })}\n`);
+	} catch {}
+}
+
+/** agy 사용량 표시. 브리지가 감지되면 기본으로 표시하고, /quota agy off로 끈 경우에만 false */
+function readAgyEnabled(): boolean {
+	try {
+		return JSON.parse(readFileSync(positionFile, "utf8"))?.agy !== false;
+	} catch {
+		return true;
+	}
+}
 
 function readPosition(): Position {
 	try {
@@ -504,6 +538,8 @@ class QuotaPanel {
 	whyLines = new Map<number, Row>();
 	/** 클릭하면 조치 효과 화면을 여는 줄 → 대상 계정 */
 	effectLines = new Map<number, Row>();
+	/** pi-acp-bridge가 사용량을 알려 주었고 agy 표시를 끄지 않았을 때만 채움 */
+	agy: AgyView | undefined;
 
 	invalidate() {}
 
@@ -536,6 +572,31 @@ class QuotaPanel {
 			}
 		}
 
+		const win = (label: string, w: NonNullable<Win>) => {
+				const head = `${fg(C.label, label)}  ${bar(w.pct, w.today?.pct)}  ${bold(fg(levelColor(w.pct), `${Math.round(w.pct)}%`.padStart(4)))}`;
+				// 리셋까지 남은 시간은 오른쪽 끝에 맞춤("곧 리셋"처럼 한글이 섞여도 폭으로 계산)
+				const until = left(w.resetAt - Date.now());
+				const reset = fg(C.dim, `↻ ${" ".repeat(Math.max(0, 5 - visibleWidth(until)))}${until}`);
+				// 보통은 2칸 이상 띄워지고, "곧 리셋"처럼 긴 값일 때만 1칸으로 줄어 테두리 안에 들어감
+				return line(`${head}${" ".repeat(Math.max(1, inner - visibleWidth(head) - visibleWidth(reset)))}${reset}`);
+		};
+		/** 구간마다 막대와 그 아래 오늘 사용량·소모 속도 줄. title을 주면 막대 위에 그 이름을 한 줄로 적음 */
+		const windows = (wins: { label: string; w: NonNullable<Win>; title?: string }[]) => {
+			let spaced = false;
+			for (const { label, w, title } of wins) {
+				// 오늘 사용량·소모 속도 줄이 붙은 구간 뒤에는 한 줄 띄워, 그 줄이 다음 구간에 딸린 것처럼 보이지 않게 함
+				if (spaced) out.push(line(""));
+				if (title) out.push(line(fg(C.label, title)));
+				out.push(win(label, w));
+				// 오늘 쓴 양은 막대의 밝은 부분과 같은 색으로 적어, 막대에서 어느 몫인지 알 수 있게 함
+				if (w.today) out.push(line(`${sub}${fg(levelColor(w.pct), todayText(w.today))}`));
+				// 소모 속도가 있을 때만 한 줄 더 표시. 리셋 전에 다 쓸 속도면 빨간색
+				const t = trendText(w);
+				if (t) out.push(line(`${sub}${fg(levelTint(t.level), t.text)}`));
+				spaced = !!t || !!w.today || !!title;
+			}
+		};
+
 		this.rows.forEach((r, i) => {
 			if (i > 0) out.push(line(""));
 			// 계정 이름은 따로 한 줄에 두고, 그 아래에 구간별 막대를 둠
@@ -545,31 +606,12 @@ class QuotaPanel {
 				out.push(line(fg(r.needsLogin ? C.warn : C.crit, r.error)));
 				return;
 			}
-			const win = (label: string, w: NonNullable<Win>) => {
-				const head = `${fg(C.label, label)}  ${bar(w.pct, w.today?.pct)}  ${bold(fg(levelColor(w.pct), `${Math.round(w.pct)}%`.padStart(4)))}`;
-				// 리셋까지 남은 시간은 오른쪽 끝에 맞춤("곧 리셋"처럼 한글이 섞여도 폭으로 계산)
-				const until = left(w.resetAt - Date.now());
-				const reset = fg(C.dim, `↻ ${" ".repeat(Math.max(0, 5 - visibleWidth(until)))}${until}`);
-				// 보통은 2칸 이상 띄워지고, "곧 리셋"처럼 긴 값일 때만 1칸으로 줄어 테두리 안에 들어감
-				return line(`${head}${" ".repeat(Math.max(1, inner - visibleWidth(head) - visibleWidth(reset)))}${reset}`);
-			};
 			// 값이 없는 구간(예: 5h 구간이 아직 시작되지 않음)은 숨김
-			const wins: [string, NonNullable<Win>][] = [];
-			if (r.h5) wins.push(["5h", r.h5]);
-			if (r.d7) wins.push(["7d", r.d7]);
+			const wins: { label: string; w: NonNullable<Win> }[] = [];
+			if (r.h5) wins.push({ label: "5h", w: r.h5 });
+			if (r.d7) wins.push({ label: "7d", w: r.d7 });
 			if (!wins.length) out.push(line(fg(C.dim, "사용 기록 없음")));
-			let spaced = false;
-			for (const [label, w] of wins) {
-				// 오늘 사용량·소모 속도 줄이 붙은 구간 뒤에는 한 줄 띄워, 그 줄이 다음 구간에 딸린 것처럼 보이지 않게 함
-				if (spaced) out.push(line(""));
-				out.push(win(label, w));
-				// 오늘 쓴 양은 막대의 밝은 부분과 같은 색으로 적어, 막대에서 어느 몫인지 알 수 있게 함
-				if (w.today) out.push(line(`${sub}${fg(levelColor(w.pct), todayText(w.today))}`));
-				// 소모 속도가 있을 때만 한 줄 더 표시. 리셋 전에 다 쓸 속도면 빨간색
-				const t = trendText(w);
-				if (t) out.push(line(`${sub}${fg(levelTint(t.level), t.text)}`));
-				spaced = !!t || !!w.today;
-			}
+			windows(wins);
 			// 급증 원인과 조치 효과는 막대와 한 줄 띄워 따로 묶음
 			const notes: [string, Map<number, Row>][] = [];
 			if (r.cause) notes.push([fg(C.warn, `원인 · ${r.cause}`), this.whyLines]);
@@ -582,6 +624,17 @@ class QuotaPanel {
 				out.push(line(text));
 			}
 		});
+
+		// agy(Antigravity CLI): pi-acp-bridge가 알려 준 마지막 조회 값. 모델 그룹마다 이름 줄과 막대를 둠
+		const agy = this.agy;
+		if (agy) {
+			if (this.rows.length || !this.loading) out.push(line(""));
+			const age = agy.fetchedAt ? fg(C.dim, agoLong(agy.fetchedAt)) : "";
+			const name = bold(fg(C.name, "Antigravity"));
+			out.push(line(`${name}${" ".repeat(Math.max(1, inner - visibleWidth(name) - visibleWidth(age)))}${age}`));
+			windows(agy.groups.map((g) => ({ label: g.window, w: g.w, title: g.label })));
+			if (agy.error) out.push(line(fg(C.dim, `마지막 조회 실패 · ${agy.error}`)));
+		}
 
 		out.push(line("")); // 아래쪽 여백
 		out.push(`${BG}${fg(C.border, `╰${"─".repeat(WIDTH - 2)}╯`)}${BG_OFF}`);
@@ -597,6 +650,7 @@ const VERBS = [
 	{ value: "move", description: "키보드로 위치 이동 (방향키, enter 저장)" },
 	{ value: "reset", description: "기본 위치(오른쪽 위)로 되돌림" },
 	{ value: "login", description: "계정 로그인 (/login 명령을 입력창에 채움)" },
+	{ value: "agy", description: "Antigravity(agy) 사용량 표시 켜기·끄기 (on|off, pi-acp-bridge 필요)" },
 	{ value: "why", description: "사용량 급증 원인 분석 (계정, 기간: 30m|1h|3h|5h|24h)" },
 	{ value: "mark", description: "조치한 시각을 기록하고 효과 측정 시작 (계정, 기간: 30m|1h|2h|3h, 메모)" },
 	{ value: "check", description: "조치 전후 비교와 판정 (계정)" },
@@ -619,9 +673,7 @@ export default function (pi: ExtensionAPI) {
 		...readPosition(),
 	};
 	const savePosition = () => {
-		try {
-			writeFileSync(positionFile, `${JSON.stringify({ offsetX: options.offsetX ?? 0, offsetY: options.offsetY ?? 0 })}\n`);
-		} catch {}
+		writeSettings({ offsetX: options.offsetX ?? 0, offsetY: options.offsetY ?? 0 });
 	};
 	let drag: { x: number; y: number; ox: number; oy: number } | undefined;
 	let tui: TUI | undefined;
@@ -908,6 +960,54 @@ export default function (pi: ExtensionAPI) {
 	// ── 조회 ──
 	// 조회 결과를 패널에 반영하고, 저장된 표본으로 소모 속도와 원인을 붙임
 	let lastStatus: Status | undefined;
+
+	// ── agy(Antigravity CLI) ──
+	let agyEnabled = readAgyEnabled();
+	/** 마지막으로 읽은 브리지 상태. /quota agy 명령이 감지 여부를 알리는 데 씀 */
+	let agyStatus: AgyStatus | undefined;
+	/**
+	 * pi-acp-bridge에 hello를 보내 마지막 조회 값을 읽고 패널에 붙임. 브리지는 첫 await 전에 reply를 채우므로
+	 * 동기로 읽힘. 확장을 불러오는 중에는 보내지 않음(apply는 session_start 뒤에만 불림).
+	 * 표본은 조회 시각을 키로 넣으므로 여러 프로세스가 같은 값을 읽어도 한 번만 저장됨
+	 */
+	const updateAgy = (now: number) => {
+		let status: AgyStatus;
+		try {
+			const msg: { version: 1; reply?: unknown } = { version: 1 };
+			pi.events.emit(HELLO_EVENT, msg);
+			status = parseHello(msg.reply);
+		} catch {
+			status = parseHello(undefined);
+		}
+		agyStatus = status;
+		// 브리지가 아직 사용량을 알려 주지 않았으면 구역을 통째로 숨김(빈 구역에 "기록 없음"만 띄우지 않음)
+		if (!status.detected || !agyEnabled || !status.groups.length) {
+			panel.agy = undefined;
+			return;
+		}
+		const account = status.account ?? null;
+		panel.agy = {
+			fetchedAt: status.fetchedAt,
+			error: status.error,
+			groups: status.groups.map((g) => {
+				const w: NonNullable<Win> = { pct: g.pct, resetAt: g.resetAt };
+				// 소모 속도와 오늘 사용량은 Claude·Codex의 7d와 같은 계산을 씀. 주간 창이 아니면 막대만 표시
+				if (isWeekly(g) && status.fetchedAt !== undefined) {
+					const provider = sampleProvider(g);
+					const fetchedAt = status.fetchedAt;
+					withStore((s) => s.addSample(provider, "7d", fetchedAt, g.pct, g.resetAt, account));
+					const samples = withStore((s) => s.samples(provider, "7d", now - recentSpan("7d"), account)) ?? [];
+					w.trend = trendOf(samples, w, "7d", now);
+					const dayStart = new Date(now).setHours(0, 0, 0, 0);
+					const since = Math.max(g.resetAt - WINDOW_MS["7d"], dayStart - TODAY_LOOKBACK);
+					const day = withStore((s) => s.samples(provider, "7d", since, account)) ?? [];
+					w.today = todayOf(day, w, dayStart, now);
+				}
+				return { label: g.label, window: windowLabel(g.windowMs), w };
+			}),
+		};
+	};
+
 	const apply = (status: Status) => {
 		lastStatus = status;
 		const now = Date.now();
@@ -931,6 +1031,7 @@ export default function (pi: ExtensionAPI) {
 			if (!row.error) row.effect = effectOf(row.id, now);
 			return row;
 		});
+		updateAgy(now);
 		panel.updatedAt = status.fetchedAt;
 		panel.loading = false;
 		rerender?.();
@@ -1483,12 +1584,12 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("quota", {
-		description: "사용 한도 패널 (on|off|refresh|move|reset|login|why|mark|check, 단축키 ctrl+shift+r / alt+u)",
+		description: "사용 한도 패널 (on|off|refresh|move|reset|login|agy|why|mark|check, 단축키 ctrl+shift+r / alt+u)",
 		// 입력이 이미 완성된 값이면 목록을 닫아 둠. 목록이 열려 있으면 Enter가 제출 대신 완성에 쓰임
 		getArgumentCompletions: (prefix) => {
 			const [verb, ...rest] = prefix.trimStart().split(/\s+/);
-			if (rest.length === 1 && (verb === "move" || verb === "login")) {
-				const values = verb === "move" ? MOVE_ARGS : PROVIDERS.map((p) => p.aliases[0]);
+			if (rest.length === 1 && (verb === "move" || verb === "login" || verb === "agy")) {
+				const values = verb === "move" ? MOVE_ARGS : verb === "agy" ? ["on", "off"] : PROVIDERS.map((p) => p.aliases[0]);
 				if (values.includes(rest[0])) return null;
 				return values.filter((v) => v.startsWith(rest[0])).map((v) => ({ value: `${verb} ${v}`, label: v }));
 			}
@@ -1570,7 +1671,25 @@ export default function (pi: ExtensionAPI) {
 				}
 				lastCtx ??= ctx;
 				await showEffect(ctx, provider?.id);
+			} else if (verb === "agy") {
+				const arg = rest[0]?.toLowerCase();
+				if (arg !== "on" && arg !== "off") {
+					ctx.ui.notify(`사용법: /quota agy on|off (지금 ${agyEnabled ? "켜짐" : "꺼짐"})`, "info");
+					return;
+				}
+				agyEnabled = arg === "on";
+				writeSettings({ agy: agyEnabled });
+				updateAgy(Date.now());
+				rerender?.();
+				const note = agyEnabled && !agyStatus?.groups.length ? ". pi-acp-bridge가 사용량을 알려 주면 표시합니다" : "";
+				ctx.ui.notify(`Antigravity 사용량 표시를 ${agyEnabled ? "켰습니다" : "껐습니다"}${note}`, "info");
 			} else if (verb === "refresh") {
+				// agy는 브리지 브로커에 조회만 요청함(브로커가 없으면 무시됨). 결과는 30초마다 읽는 hello에 반영됨
+				if (agyEnabled && agyStatus?.detected) {
+					try {
+						pi.events.emit(REFRESH_EVENT, { version: 1 });
+					} catch {}
+				}
 				if (!visible) show(ctx);
 				else await refresh(ctx, true);
 			} else toggle(ctx);

@@ -80,3 +80,11 @@ test("today is approximate when no sample is near midnight", () => {
 	// 이 창의 표본이 없으면 표시하지 않음
 	assert.equal(todayOf([{ at: now - 4 * D, pct: 90 }], win(30, 3 * D), day, now), undefined);
 });
+
+test("today is unknown when the only sample far from midnight is the latest one", () => {
+	const day = now - 10 * H;
+	// 브리지가 오늘 아침에 한 번만 조회함: 그 표본이 기준이자 현재 값이라 오늘 쓴 양을 알 수 없음
+	assert.equal(todayOf([{ at: day + 5 * H, pct: 33 }], win(33, 3 * D), day, now), undefined);
+	// 0시 직후 표본 하나뿐이면 0시 기준으로 믿을 수 있음
+	assert.deepEqual(todayOf([{ at: day + 60_000, pct: 33 }], win(33, 3 * D), day, now), { pct: 0, approx: false });
+});

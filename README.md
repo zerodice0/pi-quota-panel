@@ -96,7 +96,7 @@ While usage is spiking (the 5-hour usage rose 5 points or more within 15 minutes
 
 Once the spike stops, the cause line turns into a dim `급증 멈춤 14:32 · 동시 실행` for three hours, so the panel no longer looks like the problem is still going on. A window that would run out before it resets only colors the usage; it does not add a cause.
 
-`/quota why` opens the full analysis: the usage rise, the main cause and the action, other causes, the top sessions (the current one is marked), the cost split, context size, models and tools. `tab` switches accounts, `←`/`→` change the range, `esc` closes it.
+`/quota why` opens the full analysis: the usage rise, today's numbers since local midnight (7-day usage rise, cost, turns and sessions, whatever range is selected), the main cause and the action, other causes, the top sessions (the current one is marked), the cost split, context size, models and tools. `tab` switches accounts, `←`/`→` change the range, `esc` closes it.
 
 | Pattern | Signal | Action |
 |---|---|---|

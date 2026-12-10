@@ -318,7 +318,10 @@ const padStart = (s: string, n: number) => " ".repeat(Math.max(0, n - visibleWid
 const heading = (title: string, sub: string) => `${INDENT}${bold(fg(C.title, title))}   ${fg(C.label, sub)}`;
 const dot = fg(C.dim, " · ");
 
-function whyLines(r: Report | undefined, rangeLabel: string): string[] {
+/** 원인 분석 화면의 오늘 줄: 7d 창에서 오늘 오른 사용률과 로컬 0시부터 지금까지의 보고서 */
+type WhyToday = { pct?: Today; report?: Report };
+
+function whyLines(r: Report | undefined, rangeLabel: string, today?: WhyToday): string[] {
 	if (!r) return ["", `${INDENT}${fg(C.crit, "이력 DB를 읽을 수 없습니다")}`];
 	const out = ["", heading("사용량 원인 분석", `${r.name} · ${rangeLabel} · ${hm(r.from, r.to)}–${hm(r.to)}`), ""];
 	const delta = r.delta === undefined ? fg(C.dim, `${r.window} 표본 없음`) : bold(`${r.window} +${Math.round(r.delta)}%p`);
@@ -327,6 +330,17 @@ function whyLines(r: Report | undefined, rangeLabel: string): string[] {
 	out.push(
 		`${col("사용량")}${[delta, `${r.priced ? "비용 환산 " : ""}${amount(r.cost)}`, `${r.turns}턴`, `세션 ${r.activeSessions}개(최대 동시 ${r.peakConcurrency}개)`].join(dot)}`,
 	);
+	// 고른 기간과 상관없이 로컬 0시부터 지금까지의 수치를 함께 보여 줌
+	if (today?.report || today?.pct) {
+		const t = today.report;
+		const pct = today.pct ? bold(`7d ${today.pct.approx ? "≈" : ""}+${Math.round(today.pct.pct)}%p`) : fg(C.dim, "7d 표본 없음");
+		const parts = [pct];
+		if (t) {
+			const cost = t.priced ? `비용 환산 $${t.cost.toFixed(2)}` : `${kTokens(t.cost)} 가중 토큰`;
+			parts.push(cost, `${t.turns}턴`, `세션 ${t.activeSessions}개`);
+		}
+		out.push(`${col("오늘")}${parts.join(dot)}`);
+	}
 	if (!r.turns && !r.causes.length) {
 		out.push(`${cont()}${fg(C.dim, "이 기간에는 이 기기의 pi 기록이 없습니다")}`);
 		return out;
@@ -1346,15 +1360,24 @@ export default function (pi: ExtensionAPI) {
 					.sort((a, b) => b.cost - a.cost)[0].p,
 		);
 		let range = Math.max(0, WHY_RANGES.findIndex((r) => r.ms === (rangeMs ?? 3600_000)));
+		const todayOfId = (pid: ProviderId): WhyToday => {
+			const now = Date.now();
+			return {
+				pct: panel.rows.find((r) => r.id === pid)?.d7?.today,
+				report: buildReport(pid, new Date(now).setHours(0, 0, 0, 0), now),
+			};
+		};
 		let report = buildReport(ids[index], Date.now() - WHY_RANGES[range].ms, Date.now());
+		let today = todayOfId(ids[index]);
 		const rebuild = () => {
 			report = buildReport(ids[index], Date.now() - WHY_RANGES[range].ms, Date.now());
+			today = todayOfId(ids[index]);
 		};
 		whyOpen = true;
 		try {
 			await ctx.ui.custom<void>((t, _theme, _kb, done) => ({
 				render: (width: number) =>
-					[...whyLines(report, WHY_RANGES[range].label), ...keyHint("tab 계정 전환 · ←→ 기간 변경 · esc 닫기")].map((l) =>
+					[...whyLines(report, WHY_RANGES[range].label, today), ...keyHint("tab 계정 전환 · ←→ 기간 변경 · esc 닫기")].map((l) =>
 						truncateToWidth(l, width),
 					),
 				invalidate() {},

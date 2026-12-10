@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+- `/quota why` shows a `오늘` row below the usage row with today's numbers since local midnight, whatever range is selected: the 7-day usage rise (the same value as `오늘 +N%p` in the panel, `≈` when estimated), the cost (or weighted tokens), turns and sessions.
+
 ## 0.11.0
 
 - Antigravity (agy) usage from pi-acp-bridge: when the bridge answers `pi-acp-bridge:hello:v1` with the agy agent, the panel shows an `Antigravity` section with the age of the bridge's last usage query and, for each model group, a bar with the reset time, today's usage and the burn rate (weekly groups). The section stays hidden until the bridge reports usage (`quota` on the `agy` entry of the hello reply), and `/quota refresh` also asks the bridge's running broker for a new query (`pi-acp-bridge:quota:refresh:v1`). `/quota agy off` hides it and `/quota agy on` shows it again; the choice is kept in `~/.pi/agent/quota-panel.json`. The panel never runs `agy usage` itself.
